@@ -1,0 +1,25 @@
+/-!
+The HTTPS entrance: certificates, and sending plain HTTP there.
+-/
+
+import Registry
+
+namespace Tls
+
+/-- The certificates of `[tls] cert` and `key`, for every host. -/
+def fromFiles (j : J) : Co Nat := do
+  match j.getStr? "cert", j.getStr? "key" with
+  | some c, some k => do
+    let cert ← Fs.read c
+    let key ← Fs.read k
+    let t ← io C.tlsNew
+    needOk s!"憑證 {c} 或私鑰 {k} 不對" (C.tlsCert t "" cert key)
+    return t.val
+  | _, _ => raiseMsg "[tls] 要設定 cert + key，或 acme（二選一）"
+
+/-- Answers every request with its address on HTTPS. -/
+def redirect (port : Nat) (req : Req) : Co Resp := do
+  let at_ := if port == 443 then "" else s!":{port}"
+  return ⟨308, [("location", s!"https://{requestHost req}{at_}{req.target}")], .none, none, false⟩
+
+end Tls

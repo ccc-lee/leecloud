@@ -323,6 +323,12 @@ def limitsOf (j : J) (mb block : Nat) : Limits :=
 def ifTable {α : Type} (j : J) (k : String) (f : J → α) : Option α :=
   if (j.at_ k).isNull then none else some (f (j.at_ k))
 
+/-- The fields that name files, taken from the folder of the configuration. -/
+def pathsIn (base : String) (j : J) (ks : List String) : J :=
+  ks.foldl (fun j k => match j.getStr? k with
+    | some p => j.set k (.str (Path'.join base p))
+    | none => j) j
+
 def serveOf (base : String) (j : J) : ServeCfg :=
   { stateDir := Path'.join base ((j.getStr? "state_dir").getD ".leecloud"),
     node := (j.getStr? "node").getD "node", bind := (j.getStr? "bind").getD "0.0.0.0",
@@ -339,7 +345,7 @@ def serveOf (base : String) (j : J) : ServeCfg :=
     trusted := if j.has "trusted_proxies" then j.getStrs "trusted_proxies" else ["127.0.0.1", "::1"],
     compression := j.getBool "compression" true, shutdownTimeout := j.getNat "shutdown_timeout" 30,
     idleTimeout := j.getNat? "idle_timeout_secs", apps := (j.at_ "app").items.map (appOf base),
-    aiGateway := j.at_ "ai_gateway", s3 := j.at_ "s3", tls := j.at_ "tls", replicate := j.at_ "replicate",
+    aiGateway := j.at_ "ai_gateway", s3 := j.at_ "s3", tls := pathsIn base (j.at_ "tls") ["cert", "key"], replicate := j.at_ "replicate",
     email := j.at_ "email", ai := j.at_ "ai", isolation := j.at_ "isolation",
     natives := (j.at_ "native").items.map (fun n => match n.getStr? "cwd" with
       | some c => n.set "cwd" (.str (Path'.join base c))

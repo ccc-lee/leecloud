@@ -66,7 +66,8 @@ static void *xr(void *p, size_t n) {
 /* ---------------------------------------------------------------- errors */
 
 static char g_err[1024];
-static void set_err(const char *fmt, ...) {
+#define set_err lc__set_err /* img.c uses it too */
+void lc__set_err(const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(g_err, sizeof g_err, fmt, ap);
@@ -112,6 +113,7 @@ static void buf_put(buf_t *b, const void *s, size_t n) {
     memcpy(BP(b) + b->len, s, n);
     b->len += n;
 }
+void lc__put(u64 h, const void *p, size_t n) { buf_put(P(buf_t, h), p, n); }
 static void buf_puts(buf_t *b, const char *s) { buf_put(b, s, strlen(s)); }
 
 u64 lc_buf_new(void) { buf_t *b = xm(sizeof *b); memset(b, 0, sizeof *b); return U(b); }
@@ -370,6 +372,14 @@ u64 lc_b64_dec(u64 dst, u64 src, u64 off, u64 n) {
     return k != 1;
 }
 const char *lc_random_hex(u64 n) { uint8_t d[64]; if (n > 64) n = 64; RAND_bytes(d, (int)n); return hex_of(d, n); }
+
+/* This program, to start it again. */
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+const char *lc_self(void) { static char p[4096]; uint32_t n = sizeof p; return _NSGetExecutablePath(p, &n) ? "leecloud" : p; }
+#else
+const char *lc_self(void) { return "/proc/self/exe"; }
+#endif
 
 /* ---------------------------------------------------------------- time */
 

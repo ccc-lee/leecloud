@@ -1,0 +1,413 @@
+/-!
+The S3-compatible API over the R2 buckets, for aws-cli, rclone and the like.
+Path style (`/<bucket>/<key>`) or `<bucket>.host`; one key pair, checked by
+Signature V4 in the header or in a presigned URL.
+-/
+
+import Registry
+import Queues
+import Sign
+
+structure S3 where
+  id : String
+  secret : String
+  slots : List Slot
+  queues : Queues
+
+/-- An answer that is an error: status, S3's code, message. -/
+structure S3Err where
+  status : Nat
+  code : String
+  msg : String
+
+namespace S3
+
+abbrev Q := List (String × String)
+
+def esc (s : String) : String :=
+  ((((s.replace "&" "&amp;").replace "<" "&lt;").replace ">" "&gt;").replace "\"" "&quot;").replace "'" "&apos;"
+def unesc (s : String) : String :=
+  ((((s.replace "&lt;" "<").replace "&gt;" ">").replace "&quot;" "\"").replace "&apos;" "'").replace "&amp;" "&"
+
+def ns : String := "xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\""
+
+def xml (status : Nat) (s : String) : Resp :=
+  ⟨status, [("content-type", "application/xml")], .text ("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n" ++ s), none, false⟩
+
+/-- Errors travel as `code|S3 code|message` in an `Err`. -/
+def no (status : Nat) (code msg : String) : Err := ⟨status, code ++ "|" ++ msg⟩
+
+def errResp (e : Err) : Resp :=
+  let (code, msg) := match e.msg.indexOf? "|" with
+    | some i => (e.msg.take i, e.msg.drop (i + 1))
+    | none => match ["NoSuchUpload", "InvalidPartOrder", "InvalidPart"].find? (fun c => e.msg.startsWith c) with
+      | some c => (c, e.msg)
+      | none => ("InternalError", e.msg)
+  xml (if code == "InternalError" then 500 else e.code) s!"<Error><Code>{esc code}</Code><Message>{esc msg}</Message></Error>"
+
+/-- What stands between `<tag>` and `</tag>`, each time. -/
+def tags (x tag : String) : List String :=
+  ((x.splitOn ("<" ++ tag ++ ">")).drop 1).filterMap (fun s => match s.indexOf? ("</" ++ tag ++ ">") with
+    | some i => some (s.take i)
+    | none => none)
+
+def has (q : Q) (k : String) : Bool := q.any (fun p => p.1 == k)
+
+/-! ## Who asks -/
+
+structure Claim where
+  credential : String
+  signed : String
+  signature : String
+  stamp : String
+  payload : String
+  presigned : Bool
+
+def fromHeader (v : String) (hs : Headers) : Co Claim := do
+  if !(v.startsWith "AWS4-HMAC-SHA256") then bail (no 403 "AccessDenied" "只支援 AWS4-HMAC-SHA256")
+  let parts := ((v.drop 16).splitOn ",").map String.trim
+  let get := fun (k : String) => (parts.findSome? (fun p => if p.startsWith k then some (p.drop k.length) else none)).getD ""
+  let sha := Headers.getD hs "x-amz-content-sha256" ""
+  return ⟨get "Credential=", get "SignedHeaders=", get "Signature=", Headers.getD hs "x-amz-date" "",
+    if sha.isEmpty then "UNSIGNED-PAYLOAD" else sha, false⟩
+
+def claim (hs : Headers) (q : Q) : Co Claim := do
+  match Headers.get? hs "authorization" with
+  | some v => fromHeader v hs
+  | none =>
+    if q.lookup "X-Amz-Algorithm" == some "AWS4-HMAC-SHA256" then
+      let get := fun (k : String) => (q.lookup k).getD ""
+      return ⟨get "X-Amz-Credential", get "X-Amz-SignedHeaders", get "X-Amz-Signature", get "X-Amz-Date", "UNSIGNED-PAYLOAD", true⟩
+    else raise (no 403 "AccessDenied" "需要 AWS Signature V4 驗證")
+
+/-- `20260102T030405Z` as seconds since 1970. -/
+def stampSecs (s : String) : Option Nat :=
+  let n := fun (i k : Nat) => ((s.drop i).take k).toNat?
+  if s.length != 16 || (s.drop 8).take 1 != "T" || !(s.endsWith "Z") then none
+  else match n 0 4, n 4 2, n 6 2, n 9 2, n 11 2, n 13 2 with
+    | some y, some m, some d, some h, some mi, some sec => some (Time.dayOf y m d * 86400 + h * 3600 + mi * 60 + sec)
+    | _, _, _, _, _, _ => none
+
+/-- Equal, in a time that does not tell where the first difference is. -/
+def sameText (a b : String) : Bool :=
+  a.length == b.length && (a.data.zip b.data).foldl (fun n p => if p.1 == p.2 then n else n + 1) 0 == 0
+
+def fresh (c : Claim) (q : Q) : Co Unit := do
+  let now ← io nowSecs
+  match stampSecs c.stamp with
+  | none => bail (no 403 "AccessDenied" "X-Amz-Date 格式不對")
+  | some t =>
+    if c.presigned then
+      let life := ((q.lookup "X-Amz-Expires").bind String.toNat?).getD 0
+      if now > t + life then bail (no 403 "AccessDenied" "presigned URL 已過期")
+    else if now > t + 900 || t > now + 900 then bail (no 403 "RequestTimeTooSkewed" "請求時間和伺服器差太多")
+
+def verify (s : S3) (req : Req) (q : Q) : Co Unit := do
+  let c ← claim req.headers q
+  let scope := c.credential.splitOn "/"
+  if scope.length != 5 || scope.getD 4 "" != "aws4_request" then bail (no 403 "AccessDenied" "Credential 格式不對")
+  if scope.headD "" != s.id then bail (no 403 "InvalidAccessKeyId" "不認識的 access key")
+  fresh c q
+  let query ← io (Sign.canonicalQuery (q.filter (fun p => p.1 != "X-Amz-Signature")))
+  let headers := (c.signed.splitOn ";").map (fun h =>
+    (h, ",".intercalate ((Headers.all req.headers h).map Sign.squeeze)))
+  let want ← io (Sign.signature s.secret (scope.drop 1) c.stamp (Sign.canonical req.method req.path query headers c.payload))
+  if !(sameText want c.signature) then bail (no 403 "SignatureDoesNotMatch" "簽章不符")
+
+/-! ## Buckets -/
+
+/-- Bucket → its app; of two apps with the same bucket the first. -/
+def buckets (s : S3) : IO (List (String × App)) := do
+  let mut out : List (String × App) := []
+  for x in s.slots do
+    let a ← x.get
+    for b in Wrangler.r2s a.cfg do
+      let n := Wrangler.bucketName b
+      if !(out.any (fun p => p.1 == n)) then out := out ++ [(n, a)]
+  return out.mergeSort (fun a b => decide (a.1 ≤ b.1))
+
+def notify (s : S3) (a : App) (bucket action key : String) : Co Unit := do
+  let obj ← (if action == "DeleteObject" then pure J.null else do
+    let r ← a.r2Store
+    let o ← r.head bucket key
+    return o.getD .null : Co J)
+  notifyR2 s.queues a bucket action key obj
+
+/-- `Range: bytes=…` as first and last byte. -/
+def rangeOf (h : Option String) (size : Nat) : Option (Nat × Nat) :=
+  let v := h.getD ""
+  match v.startsWith "bytes=", (v.drop 6).splitOn "-" with
+  | true, [a, b] => match a.trim.toNat?, b.trim.toNat? with
+    | some x, some y => some (x, Nat.min y (size - 1))
+    | some x, none => if b.trim.isEmpty then some (x, size - 1) else none
+    | none, some n => if a.trim.isEmpty then some (size - n, size - 1) else none
+    | none, none => none
+  | _, _ => none
+
+def getObject (r : R2) (bucket key : String) (req : Req) : Co Resp := do
+  match ← r.head bucket key with
+  | none => raise (no 404 "NoSuchKey" "物件不存在")
+  | some m => do
+    let size := m.getNat "size" 0
+    let etag := s!"\"{m.getStr "etag"}\""
+    if Headers.get? req.headers "if-none-match" == some etag then return ⟨304, [("etag", etag)], .none, none, false⟩
+    let rg := rangeOf (Headers.get? req.headers "range") size
+    match rg with
+    | some (a, b) => if a > b || a ≥ size then bail (no 416 "InvalidRange" "Range 超出範圍")
+    | none => pure ()
+    let (a, b) := rg.getD (0, size - 1)
+    let len := if size == 0 then 0 else b - a + 1
+    let http := m.at_ "httpMetadata"
+    let opt := fun (f n : String) => ((http.getStr? f).map (fun v => (n, v))).toList
+    let hs : Headers := [("content-type", (http.getStr? "contentType").getD "application/octet-stream"), ("content-length", toString len),
+        ("etag", etag), ("last-modified", Time.http (m.getNat "uploaded" 0)), ("accept-ranges", "bytes")]
+      ++ opt "contentLanguage" "content-language" ++ opt "contentDisposition" "content-disposition"
+      ++ opt "contentEncoding" "content-encoding" ++ opt "cacheControl" "cache-control"
+      ++ (m.at_ "customMetadata").fields.filterMap (fun p => p.2.str?.map (fun v => ("x-amz-meta-" ++ p.1, v)))
+      ++ (if rg.isSome then [("content-range", s!"bytes {a}-{b}/{size}")] else [])
+    let st := if rg.isSome then 206 else 200
+    if req.method == "HEAD" || len == 0 then return ⟨st, hs, .none, none, false⟩
+    let p ← io (r.filePath bucket key)
+    let f ← io (C.openFd p (u 0) (u 0))
+    if f.val == 0 then bail ⟨500, "InternalError|物件的檔案不見了"⟩
+    let src ← io (fileSource (f.val - 1) a len)
+    return ⟨st, hs, .stream src (io (C.fdClose (u (f.val - 1)))), none, false⟩
+
+/-! ## Writing -/
+
+/-- R2's metadata from the request's headers. -/
+def metaOf (hs : Headers) : J × J :=
+  let one := fun (n f : String) => ((Headers.get? hs n).map (fun v => (f, J.str v))).toList
+  let coding := ((Headers.getD hs "content-encoding" "").splitOn ",").map String.trim |>.filter (fun e => e != "aws-chunked" && !e.isEmpty)
+  (.obj (one "content-type" "contentType" ++ one "content-language" "contentLanguage" ++ one "content-disposition" "contentDisposition"
+      ++ one "cache-control" "cacheControl" ++ (if coding.isEmpty then [] else [("contentEncoding", J.str (", ".intercalate coding))])),
+   .obj (hs.filterMap (fun p => if p.1.startsWith "x-amz-meta-" then some (p.1.drop 11, J.str p.2) else none)))
+
+def cut {α : Type} : Co α := raise (no 400 "IncompleteBody" "內容不完整")
+
+/-- The content inside `aws-chunked` framing: each piece has a line with its
+length and signature before it. -/
+def unframe (s : Source) (raw : Buf) (left : IO.Ref Nat) (over : IO.Ref Bool) (out : Buf) : Co Bool := do
+  let n ← io left.get
+  let have_ ← io raw.len
+  let line ← io (raw.find? 0 "\r\n")
+  if (← io over.get) then return false
+  else if n > 0 then
+    if have_ == 0 then
+      let m ← s.next raw
+      if m then return true else cut
+    else
+      let k ← io (out.take raw n)
+      io (left.set (n - k))
+      return true
+  else match line with
+    | none => do
+      let m ← s.next raw
+      if m then return true
+      else if have_ == 0 then return false
+      else cut
+    | some i => do
+      let l ← io (raw.raw 0 i)
+      io (raw.drop (i + 2))
+      -- an empty line ends a piece
+      if l.isEmpty then return true
+      else match hexNat (l.takeWhile (fun c => c != ';')) with
+        | none => raise (no 400 "InvalidRequest" "aws-chunked 的格式不對")
+        | some 0 => do
+          io (over.set true)
+          let _ ← s.discard 65536
+          return false
+        | some k => do
+          io (left.set k)
+          return true
+
+/-- Takes the body to a temporary file, and compares a signed SHA-256. -/
+def receiveBody (r : R2) (req : Req) : Co (String × Received) := do
+  let sha := Headers.getD req.headers "x-amz-content-sha256" ""
+  let framed := sha.startsWith "STREAMING-" || ((Headers.getD req.headers "content-encoding" "").splitOn "aws-chunked").length > 1
+  let tmp ← io r.tmpPath
+  let got ← (if framed then scoped (fun raw => do
+      let left ← io (IO.mkRef 0)
+      let over ← io (IO.mkRef false)
+      receive ⟨unframe req.body raw left over, none⟩ tmp)
+    else receive req.body tmp : Co Received)
+  if sha.length == 64 && sha != got.sha then
+    io (Fs.remove tmp)
+    bail (no 400 "XAmzContentSHA256Mismatch" "內容和 x-amz-content-sha256 不符")
+  return (tmp, got)
+
+def okEtag (e : String) : Resp := ⟨200, [("etag", s!"\"{e}\"")], .none, none, false⟩
+
+def putObject (r : R2) (bucket key : String) (req : Req) : Co Resp := do
+  let (h, c) := metaOf req.headers
+  let (tmp, got) ← receiveBody r req
+  let _ ← r.commit bucket key tmp got.size got.md5 h c
+  return okEtag got.md5
+
+def uploadPart (r : R2) (bucket id : String) (n : Nat) (req : Req) : Co Resp := do
+  if n < 1 || n > 10000 then bail (no 400 "InvalidArgument" "partNumber 要在 1–10000")
+  let up ← r.upload id
+  if up.map (·.1) != some bucket then bail (no 404 "NoSuchUpload" s!"找不到上傳 {id}")
+  let (tmp, got) ← receiveBody r req
+  r.commitPart id n tmp got.size got.md5
+  return okEtag got.md5
+
+def completeUpload (r : R2) (bucket key id : String) (req : Req) : Co Resp := do
+  let x ← req.body.text
+  let parts := (tags x "Part").map (fun p =>
+    (((((tags p "PartNumber").headD "").trim).toNat?).getD 0, unesc ((tags p "ETag").headD "").trim))
+  let o ← r.completeUpload id parts
+  return xml 200 s!"<CompleteMultipartUploadResult {ns}><Location>/{esc bucket}/{esc key}</Location><Bucket>{esc bucket}</Bucket><Key>{esc key}</Key><ETag>&quot;{esc (o.getStr "etag")}&quot;</ETag></CompleteMultipartUploadResult>"
+
+def copyObject (s : S3) (a : App) (r : R2) (bucket key : String) (hs : Headers) : Co Resp := do
+  let from_ ← io (C.pctDec (((Headers.getD hs "x-amz-copy-source" "").splitOn "?").headD "" |>.dropWhile (fun c => c == '/')) (u 0))
+  match from_.indexOf? "/" with
+  | none => raise (no 400 "InvalidArgument" "x-amz-copy-source 格式不對")
+  | some i => do
+    let (sb, sk) := (from_.take i, from_.drop (i + 1))
+    let bs ← io s.buckets
+    match bs.lookup sb with
+    | none => raise (no 404 "NoSuchBucket" s!"找不到 bucket {sb}")
+    | some o => do
+      if o.name != a.name then bail (no 501 "NotImplemented" "目前只能在同一個應用的 bucket 之間複製")
+      let m := if Headers.get? hs "x-amz-metadata-directive" == some "REPLACE" then some (metaOf hs) else none
+      match ← r.copy sb sk bucket key m with
+      | none => raise (no 404 "NoSuchKey" "來源物件不存在")
+      | some x =>
+        return xml 200 s!"<CopyObjectResult><LastModified>{Time.iso (x.getNat "uploaded" 0)}</LastModified><ETag>&quot;{esc (x.getStr "etag")}&quot;</ETag></CopyObjectResult>"
+
+def deleteObjects (s : S3) (a : App) (r : R2) (bucket : String) (req : Req) : Co Resp := do
+  let x ← req.body.text
+  let quiet := ((tags x "Quiet").headD "").trim == "true"
+  let keys := (tags x "Object").filterMap (fun o => (tags o "Key").head?.map unesc)
+  for k in keys do
+    r.delete1 bucket k
+    s.notify a bucket "DeleteObject" k
+  return xml 200 s!"<DeleteResult {ns}>{if quiet then "" else String.join (keys.map (fun k => s!"<Deleted><Key>{esc k}</Key></Deleted>"))}</DeleteResult>"
+
+/-! ## Listing -/
+
+def listBuckets (s : S3) : IO Resp := do
+  let bs ← s.buckets
+  return xml 200 s!"<ListAllMyBucketsResult {ns}><Owner><ID>leecloud</ID><DisplayName>leecloud</DisplayName></Owner><Buckets>{String.join (bs.map (fun b => s!"<Bucket><Name>{esc b.1}</Name><CreationDate>{Time.iso 0}</CreationDate></Bucket>"))}</Buckets></ListAllMyBucketsResult>"
+
+def token (s : String) : IO String := withBuf (fun o => withBuf (fun b => do
+  b.put s
+  C.b64Enc (u o.h) (u b.h) (u 1)
+  o.text))
+
+def untoken (s : String) : IO String := withBuf (fun o => withBuf (fun b => do
+  b.put s
+  let _ ← C.b64Dec (u o.h) (u b.h) (u 0) (u nowhere)
+  o.text))
+
+def listObjects (r : R2) (bucket : String) (q : Q) : Co Resp := do
+  let v2 := q.lookup "list-type" == some "2"
+  let url := q.lookup "encoding-type" == some "url"
+  let enc := fun (s : String) => if url then Sign.enc s true else pure (esc s)
+  let pre := (q.lookup "prefix").getD ""
+  let delim := (q.lookup "delimiter").getD ""
+  let max := Nat.max 1 (Nat.min 1000 (((q.lookup "max-keys").bind String.toNat?).getD 1000))
+  let cursor ← io (if v2 then (match q.lookup "continuation-token" with
+      | some t => untoken t
+      | none => pure ((q.lookup "start-after").getD ""))
+    else pure ((q.lookup "marker").getD ""))
+  let page ← r.list bucket pre max cursor delim
+  let objs := (page.at_ "objects").items
+  let prefixes := page.getStrs "delimitedPrefixes"
+  let more := page.getBool "truncated" false
+  let body ← io (do
+    let p ← enc pre
+    let d ← enc delim
+    let next := page.getStr "cursor"
+    let t ← token next
+    let nx ← enc next
+    let mut rows : List String := []
+    for o in objs do
+      let k ← enc (o.getStr "key")
+      rows := s!"<Contents><Key>{k}</Key><LastModified>{Time.iso (o.getNat "uploaded" 0)}</LastModified><ETag>&quot;{esc (o.getStr "etag")}&quot;</ETag><Size>{o.getNat "size" 0}</Size><StorageClass>STANDARD</StorageClass></Contents>" :: rows
+    let mut pres : List String := []
+    for x in prefixes do
+      let k ← enc x
+      pres := s!"<CommonPrefixes><Prefix>{k}</Prefix></CommonPrefixes>" :: pres
+    return s!"<ListBucketResult {ns}><Name>{esc bucket}</Name><Prefix>{p}</Prefix><MaxKeys>{max}</MaxKeys><IsTruncated>{if more then "true" else "false"}</IsTruncated>"
+      ++ (if delim.isEmpty then "" else s!"<Delimiter>{d}</Delimiter>") ++ (if url then "<EncodingType>url</EncodingType>" else "")
+      ++ (if v2 then s!"<KeyCount>{objs.length + prefixes.length}</KeyCount>" ++ (if more then s!"<NextContinuationToken>{t}</NextContinuationToken>" else "")
+        else if more then s!"<NextMarker>{nx}</NextMarker>" else "")
+      ++ String.join rows.reverse ++ String.join pres.reverse ++ "</ListBucketResult>")
+  return xml 200 body
+
+/-! ## Requests -/
+
+def onBucket (s : S3) (a : App) (r : R2) (bucket : String) (req : Req) (q : Q) : Co Resp := do
+  match req.method with
+  | "GET" =>
+    if has q "location" then return xml 200 s!"<LocationConstraint {ns}>auto</LocationConstraint>"
+    else listObjects r bucket q
+  | "HEAD" => return Resp.empty 200
+  | "POST" => if has q "delete" then s.deleteObjects a r bucket req else raise (no 405 "MethodNotAllowed" "不支援的 bucket 操作")
+  | _ => raise (no 405 "MethodNotAllowed" "不支援的 bucket 操作")
+
+def onObject (s : S3) (a : App) (r : R2) (bucket key : String) (req : Req) (q : Q) : Co Resp := do
+  let id := (q.lookup "uploadId").getD ""
+  match req.method with
+  | "GET" => getObject r bucket key req
+  | "HEAD" => getObject r bucket key req
+  | "PUT" =>
+    if has q "partNumber" && has q "uploadId" then uploadPart r bucket id (((q.lookup "partNumber").bind String.toNat?).getD 0) req
+    else if (Headers.get? req.headers "x-amz-copy-source").isSome then
+      let x ← s.copyObject a r bucket key req.headers
+      s.notify a bucket "CopyObject" key
+      return x
+    else
+      let x ← putObject r bucket key req
+      s.notify a bucket "PutObject" key
+      return x
+  | "DELETE" =>
+    if has q "uploadId" then
+      r.abortUpload id
+      return Resp.empty 204
+    else
+      r.delete1 bucket key
+      s.notify a bucket "DeleteObject" key
+      return Resp.empty 204
+  | "POST" =>
+    if has q "uploads" then
+      let (h, c) := metaOf req.headers
+      let id ← r.createUpload bucket key h c
+      return xml 200 s!"<InitiateMultipartUploadResult {ns}><Bucket>{esc bucket}</Bucket><Key>{esc key}</Key><UploadId>{id}</UploadId></InitiateMultipartUploadResult>"
+    else if has q "uploadId" then
+      let x ← completeUpload r bucket key id req
+      s.notify a bucket "CompleteMultipartUpload" key
+      return x
+    else raise (no 405 "MethodNotAllowed" "不支援的操作")
+  | _ => raise (no 405 "MethodNotAllowed" "不支援的操作")
+
+/-- The bucket and the key: from the path, unless the host named the bucket. -/
+def splitBucket (host : Option String) (path : String) : String × String :=
+  match host, path.indexOf? "/" with
+  | some b, _ => (b, path)
+  | none, some i => (path.take i, path.drop (i + 1))
+  | none, none => (path, "")
+
+def answer (s : S3) (req : Req) : Co Resp := do
+  let q ← io (queryParams (req.query.getD ""))
+  s.verify req q
+  let bs ← io s.buckets
+  let path ← io (C.pctDec (req.path.dropWhile (fun c => c == '/')) (u 0))
+  let host := Headers.getD req.headers "host" ""
+  let first := firstLabel host
+  let (bucket, key) := splitBucket (if host.any (fun c => c == '.') && (bs.lookup first).isSome then some first else none) path
+  if bucket.isEmpty then return (← io s.listBuckets)
+  match bs.lookup bucket with
+  | none => raise (no 404 "NoSuchBucket" s!"找不到 bucket {bucket}")
+  | some a => do
+    let r ← a.r2Store
+    if key.isEmpty then s.onBucket a r bucket req q else s.onObject a r bucket key req q
+
+def handle (s : S3) (req : Req) : Co Resp := do
+  match ← (s.answer req).attempt with
+  | .ok r => return r
+  | .error e => return errResp e
+
+end S3

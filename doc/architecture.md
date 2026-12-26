@@ -17,6 +17,7 @@ flowchart LR
 |---|---|---|
 | Lee | `src/` | 所有邏輯：事件迴圈、HTTP 伺服器與用戶端、閘道、設定檔解析（JSON5、TOML）、每一種綁定、排程、佇列、部署、管理 API、指令列 |
 | C | `native/lc.c` | 只有 Lee 做不到的底層：系統呼叫（socket、epoll、程序、檔案）、位元組緩衝區，以及呼叫 SQLite、OpenSSL、zlib、brotli。不含任何決策 |
+| C | `native/img.c` | 圖片格式的編解碼與逐像素的迴圈；尺寸、步驟、顏色都在 `Images.lee` 決定 |
 | JavaScript | `runtime/` | 在 Worker 程序裡執行，提供 `env.DB`、`WebSocketPair`、`HTMLRewriter` 等 Cloudflare 的介面，轉成對綁定 API 的呼叫 |
 
 Worker 的程式碼本來就是 JavaScript，需要一個 JavaScript 引擎，所以用 Node.js。`runtime/` 取自 rucloud（MIT 授權，見 `LICENSE-rucloud`）。

@@ -6,6 +6,9 @@ import Bindings
 import Background
 import Admin
 import Native
+import S3
+import Tls
+import Images
 
 namespace Server
 
@@ -107,6 +110,11 @@ def grants (cfg : ServeCfg) : List (String × List (String × String)) :=
   let names := (all.map (·.1)).eraseDups
   names.map (fun n => (n, ("LEECLOUD_ADMIN_URL", url) :: ((all.filter (fun p => p.1 == n)).map (·.2)).flatten))
 
+/-- HTTPS: the admin API at its own host, the apps at theirs. The admin API is
+served this way only, so its token never travels in the clear. -/
+def httpsEntry (host : Option String) (admin apps : Req → Co Resp) (req : Req) : Co Resp :=
+  if host.map String.toLower == some (requestHost req).toLower then admin req else apps req
+
 def run (version : String) (cfg : ServeCfg) (dev : Bool) : Co Unit := do
   Fs.mkdirs cfg.stateDir
   let root ← io (Fs.realD cfg.stateDir)
@@ -133,13 +141,13 @@ def run (version : String) (cfg : ServeCfg) (dev : Bool) : Co Unit := do
   spawn (hourly analytics.purgeOld)
   let mailer ← Email.openAt root ca cfg.email
   let ai ← Ai.openAt root ctx.trust cfg.ai
-  let hub : Hub := ⟨reg, queues, analytics, mailer, ai, fun _ => raiseMsg "Images 還沒做", fun _ => raiseMsg "Images 還沒做"⟩
+  let hub : Hub := ⟨reg, queues, analytics, mailer, ai, Images.info, Images.transform sockDir⟩
   let never ← io Stop.new
   let quiet ← io (IO.mkRef 0)
-  spawn (serve ⟨false, false, quiet, never⟩ (bfd.val - 1) (bindingsApi hub))
+  spawn (serve ⟨0, false, quiet, never⟩ (bfd.val - 1) (bindingsApi hub))
   let stop ← io Stop.new
   let active ← io (IO.mkRef 0)
-  let pub : ServerOpts := ⟨false, cfg.compression, active, stop⟩
+  let pub : ServerOpts := ⟨0, cfg.compression, active, stop⟩
   let mut slots : List Slot := []
   for e in cfg.apps do
     let name ← appName e
@@ -158,12 +166,13 @@ def run (version : String) (cfg : ServeCfg) (dev : Bool) : Co Unit := do
     spawn (n.supervise stop 1000)
     spawn (n.healthLoop stop)
   let mut fds : List Nat := []
+  let toHttps := cfg.tls.getBool "redirect_http" false
   for s in slots do
     let a ← io s.get
     let host := match cfg.domain with
       | some d => s.name ++ "." ++ d.base
       | none => s.name ++ ".localhost"
-    let edgeUrl := (cfg.edge.map (fun p => s!"http://{host}:{p}")).getD ""
+    let edgeUrl := ((if toHttps then none else cfg.edge).map (fun p => s!"http://{host}:{p}")).getD ""
     match s.entry.port with
     | some port => do
       let l ← listenOn cfg.bind port
@@ -177,21 +186,39 @@ def run (version : String) (cfg : ServeCfg) (dev : Bool) : Co Unit := do
   let lock ← io Lock.new
   let dep : Deployer := ⟨ctx, reg, queues, cfg.shutdownTimeout, cfg.dynamic, cfg.install, lock⟩
   dep.loadRuntimeApps
+  let adm : Admin := ⟨version, dep, queues, analytics, mailer, ai, cfg.admin.bind (fun a => a.token), stop⟩
   match cfg.admin with
   | some a => do
     -- not ended with the others: `/health` tells a load balancer to look elsewhere
     let l ← listenOn a.bind a.port
-    let adm : Admin := ⟨version, dep, queues, analytics, mailer, ai, a.token, stop⟩
-    spawn (serve ⟨false, cfg.compression, quiet, never⟩ l adm.handle)
+    spawn (serve ⟨0, cfg.compression, quiet, never⟩ l adm.handle)
     io (logInfo s!"管理埠：http://{a.bind}:{a.port}（/health、/metrics、/apps/<應用>/tail）")
   | none => pure ()
+  let tlsPort := cfg.tls.getNat "port" 443
+  if !cfg.tls.isNull then
+    let certs ← Tls.fromFiles cfg.tls
+    let l ← listenOn cfg.bind tlsPort
+    fds := fds ++ [l]
+    spawn (serve { pub with tls := certs } l (httpsEntry (cfg.admin.bind (fun a => a.host)) adm.handle (edge reg)))
+    io (logInfo s!"HTTPS：https://<網域>:{tlsPort}（依 Host 分派）")
   match cfg.edge with
   | some port => do
     let l ← listenOn cfg.bind port
     fds := fds ++ [l]
-    spawn (serve pub l (edge reg))
-    io (logInfo s!"edge：http://<應用名稱>.localhost:{port}（依 Host 分派）")
+    if toHttps then
+      spawn (serve pub l (Tls.redirect tlsPort))
+      io (logInfo s!"edge：http://…:{port} 全部轉址到 HTTPS")
+    else
+      spawn (serve pub l (edge reg))
+      io (logInfo s!"edge：http://<應用名稱>.localhost:{port}（依 Host 分派）")
   | none => pure ()
+  if !cfg.s3.isNull then
+    let port := cfg.s3.getNat "port" 8780
+    let l ← listenOn cfg.bind port
+    fds := fds ++ [l]
+    let s3 : S3 := ⟨cfg.s3.getStr "access_key_id", cfg.s3.getStr "secret_access_key", slots, queues⟩
+    spawn (serve pub l s3.handle)
+    io (logInfo s!"S3 API：http://{shownHost cfg.bind}:{port}（路徑形式：/<bucket>/<key>）")
   -- until a signal
   let rt ← theRt
   let asked ← io Stop.new

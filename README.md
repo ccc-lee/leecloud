@@ -6,10 +6,11 @@
 
 ## 開始
 
-需要 Linux、Node.js 22.15 以上、Lee，以及 SQLite、OpenSSL、zlib、brotli 的開發套件：
+需要 Linux、Node.js 22.15 以上、Lee，以及 SQLite、OpenSSL、zlib、brotli、libpng、libjpeg、libwebp、giflib 的開發套件：
 
 ```bash
-sudo apt install build-essential libsqlite3-dev libssl-dev zlib1g-dev libbrotli-dev
+sudo apt install build-essential libsqlite3-dev libssl-dev zlib1g-dev libbrotli-dev \
+  libpng-dev libjpeg-dev libwebp-dev libgif-dev
 cargo install lee
 ./build.sh                                      # 產生 build/leecloud
 ```
@@ -32,17 +33,39 @@ build/leecloud --help                           # 所有指令
 | Durable Objects（SQLite 儲存、alarm、WebSocket hibernation、RPC） | `durable_objects`、`migrations` |
 | Queues、Cron Triggers、Workflows | `queues`、`triggers`、`workflows` |
 | Service bindings、Rate Limiting、Hyperdrive（連線字串） | `services`、`ratelimits`、`hyperdrive` |
+| Images（縮放、裁切、旋轉、模糊、疊圖；PNG、JPEG、WebP、GIF，沒有 AVIF） | `images` |
 | 寄信（SMTP）、Workers AI（轉給 OpenAI 相容的後端） | `send_email`、`ai` |
 
 另外有版本部署與 rollback、密鑰、管理介面、metrics、即時 log、備份還原、執行中新增應用。
 
-還沒有的：S3 相容 API、HTTPS 與自動憑證、Images、作業系統層級的隔離、持續複寫、AI Gateway。需要 HTTPS 時，先在前面放反向代理。
+HTTPS 與 R2 的 S3 相容 API 在 `leecloud.toml` 開啟：
+
+```toml
+[edge]
+port = 80
+[tls]
+port = 443
+cert = "cert.pem"
+key = "key.pem"
+redirect_http = true          # HTTP 全部轉到 HTTPS
+[s3]
+port = 8780
+access_key_id = "…"
+secret_access_key = "…"
+```
+
+```bash
+aws --endpoint-url http://localhost:8780 s3 cp big.iso s3://my-bucket/
+```
+
+還沒有的：自動申請憑證、作業系統層級的隔離、持續複寫、AI Gateway。
 
 ## 哪些不是 Lee
 
 | 部分 | 語言 | 為什麼 |
 |---|---|---|
 | `native/lc.c` | C | Lee 的標準函式庫沒有 epoll、TLS、SQLite 等底層功能，用 FFI 呼叫。這裡只有底層動作，決定都在 Lee |
+| `native/img.c` | C | 圖片格式的編解碼（libpng、libjpeg、libwebp、giflib）與逐像素的迴圈；尺寸與步驟在 Lee |
 | `runtime/` | JavaScript | 在 Worker 程序裡提供 Cloudflare 的介面；Worker 本身是 JavaScript，由 Node.js 執行 |
 | `web/`、`templates/`、`examples/`、`apps/` | HTML、JavaScript、TypeScript | 管理介面、專案範本與範例應用 |
 

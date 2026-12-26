@@ -214,7 +214,7 @@ def kvImport (p : Parsed) : Co Unit := do
             return some t : IO (Option String))
           scoped (fun b => scoped (fun raw => do
             io (raw.put v)
-            needOk "value 不是 base64" (C.b64Dec (u b.h) (u raw.h) (u 0) (u 0))
+            needOk "value 不是 base64" (C.b64Dec (u b.h) (u raw.h) (u 0) (u nowhere))
             Kv.put d ns k b m exp))
           n := n + 1
       | _, _ => pure ()

@@ -1,0 +1,354 @@
+/-!
+`env.IMAGES`: resizing, cropping, turning, flipping, blurring, brightness and
+contrast, drawing one picture on another. Which steps, and the sizes, are
+worked out here; the pixels and the file formats are in `native/img.c`.
+
+A change runs in a process of its own (`leecloud image-job`), so a large
+picture does not hold up the server, nor a malformed one end it.
+Numbers are in thousandths.
+-/
+
+import Fs
+import Json
+import Proc
+
+structure Color where
+  r : Nat
+  g : Nat
+  b : Nat
+  a : Nat
+
+namespace Images
+
+def maxSide : Nat := 12000
+
+def mimes : List (Nat × String) :=
+  [(1, "image/png"), (2, "image/jpeg"), (3, "image/webp"), (4, "image/gif"), (5, "image/avif"), (6, "image/svg+xml")]
+
+def info (b : Buf) : Co J := do
+  let k ← io (C.imgKind (u b.h))
+  let w ← io C.imgIw
+  let h ← io C.imgIh
+  let n ← io b.len
+  if k.val == 6 then return .obj [("format", .str "image/svg+xml")]
+  match mimes.lookup k.val with
+  | none => raiseMsg "認不出圖片的格式"
+  | some m => return .obj [("format", .str m), ("fileSize", .nat n), ("width", .nat w.val), ("height", .nat h.val)]
+
+/-! ## Reading the options -/
+
+/-- A number: negative or not, and its size in thousandths. -/
+structure Milli where
+  neg : Bool
+  n : Nat
+
+/-- 0 when negative. -/
+def Milli.toNat (m : Milli) : Nat := if m.neg then 0 else m.n
+
+def milliOf (s : String) : Option Milli :=
+  let (neg, t) := if s.startsWith "-" then (true, s.drop 1) else (false, s)
+  let (whole, frac) := match t.splitOn "." with
+    | [w, f] => (w, f)
+    | _ => (t, "")
+  let digits := (frac.takeWhile Char.isDigit).take 3
+  match whole.toNat?, ((digits ++ "000").take 3).toNat? with
+  | some w, some f => some ⟨neg, w * 1000 + f⟩
+  | _, _ => none
+
+def milli? (j : J) (k : String) : Option Milli :=
+  match j.at_ k with
+  | .num t => milliOf t
+  | _ => none
+
+/-- A number that may not be negative, at most `top`. -/
+def level (j : J) (k : String) (dflt top : Nat) : Nat :=
+  match milli? j k with
+  | some x => Nat.min top x.toNat
+  | none => dflt
+
+def named : List (String × Color) := [
+  ("transparent", ⟨0, 0, 0, 0⟩), ("white", ⟨255, 255, 255, 255⟩), ("black", ⟨0, 0, 0, 255⟩), ("red", ⟨255, 0, 0, 255⟩),
+  ("green", ⟨0, 128, 0, 255⟩), ("blue", ⟨0, 0, 255, 255⟩), ("gray", ⟨128, 128, 128, 255⟩), ("grey", ⟨128, 128, 128, 255⟩)]
+
+def hexColor (h : String) : Option Color :=
+  let h := if h.length == 3 then String.mk ((h.data.map (fun c => [c, c])).flatten) else h
+  let at_ := fun (i : Nat) => hexNat ((h.drop i).take 2)
+  if h.length != 6 && h.length != 8 then none
+  else match at_ 0, at_ 2, at_ 4, (if h.length == 8 then at_ 6 else some 255) with
+    | some r, some g, some b, some a => some ⟨r, g, b, a⟩
+    | _, _, _, _ => none
+
+def rgbColor (inner : String) : Option Color :=
+  let xs := (inner.splitOn ",").map (fun p => (milliOf p.trim).map Milli.toNat)
+  let byte := fun (n : Nat) => Nat.min 255 (n / 1000)
+  match xs with
+  | [some r, some g, some b] => some ⟨byte r, byte g, byte b, 255⟩
+  | [some r, some g, some b, some a] => some ⟨byte r, byte g, byte b, (Nat.min 1000 a * 255 + 500) / 1000⟩
+  | _ => none
+
+/-- `#rrggbb`, `#rgb`, `rgb(r,g,b)`, `rgba(r,g,b,a)` or a common name. -/
+def color? (s : String) : Option Color :=
+  let s := s.trim.toLower
+  match named.lookup s with
+  | some c => some c
+  | none =>
+    if s.startsWith "#" then hexColor (s.drop 1)
+    else if s.endsWith ")" && s.startsWith "rgba(" then rgbColor ((s.drop 5).dropRight 1)
+    else if s.endsWith ")" && s.startsWith "rgb(" then rgbColor ((s.drop 4).dropRight 1)
+    else none
+
+def color (j : J) (k : String) : Co Color := do
+  let s := (j.getStr? k).getD "white"
+  match color? s with
+  | some c => return c
+  | none => raiseMsg s!"認不出顏色 {s}"
+
+/-- Which part stays when cropping, across and down. -/
+def gravity (j : J) : Nat × Nat :=
+  match j with
+  | .str "left" => (0, 500)
+  | .str "right" => (1000, 500)
+  | .str "top" => (500, 0)
+  | .str "bottom" => (500, 1000)
+  | .obj _ => (level j "x" 500 1000, level j "y" 500 1000)
+  | _ => (500, 500)
+
+def side (j : J) (k : String) : Co (Option Nat) := do
+  match milli? j k with
+  | none => return none
+  | some x => do
+    let n := (x.toNat + 500) / 1000
+    if x.toNat < 1000 || n > maxSide then bailMsg s!"寬高要在 1 到 {maxSide} 之間"
+    return some n
+
+/-! ## Sizes -/
+
+/-- a·b/c, to the nearest, at least 1. -/
+def scale (a b c : Nat) : Nat := Nat.max 1 ((2 * a * b + c) / (2 * c))
+
+/-- The largest size of the same shape inside the box. -/
+def inside (w h tw th : Nat) : Nat × Nat :=
+  if tw * h ≤ th * w then (tw, scale h tw w) else (scale w th h, th)
+
+/-- The smallest size of the same shape that covers the box. -/
+def covering (w h tw th : Nat) : Nat × Nat :=
+  if tw * h ≥ th * w then (tw, scale h tw w) else (scale w th h, th)
+
+/-! ## Pixels -/
+
+/-- A picture, changed in place; the steps replace what the cell holds. -/
+abbrev Pic := IO.Ref Nat
+
+def hold (h : UInt64) : Co Nat := do
+  if h.val == 0 then
+    let e ← io (cErr "圖片")
+    bailMsg (e.msg.replace "圖片：" "")
+  return h.val
+
+def decode (b : Buf) : Co Nat := do
+  let k ← io (C.imgKind (u b.h))
+  let m := mimes.lookup k.val
+  if m.isNone then bailMsg "認不出圖片的格式"
+  if k.val > 4 then bailMsg s!"leecloud 的 Images 不能讀 {m.getD ""}"
+  let h ← io (C.imgDecode (u b.h))
+  hold h
+
+def width (p : Pic) : Co Nat := do
+  let h ← io p.get
+  let n ← io (C.imgW (u h))
+  return n.val
+
+def height (p : Pic) : Co Nat := do
+  let h ← io p.get
+  let n ← io (C.imgH (u h))
+  return n.val
+
+def step (p : Pic) (f : UInt64 → IO UInt64) : Co Unit := do
+  let h ← io p.get
+  let r ← io (f (u h))
+  let _ ← hold r
+  return ()
+
+def step_ (p : Pic) (f : UInt64 → IO Unit) : Co Unit := do
+  let h ← io p.get
+  io (f (u h))
+
+def sized (p : Pic) (w h : Nat) : Co Unit := do
+  let w0 ← width p
+  let h0 ← height p
+  if w != w0 || h != h0 then step p (fun x => C.imgResize x (u w) (u h))
+
+def crop (p : Pic) (tw th : Nat) (g : J) : Co Unit := do
+  let w ← width p
+  let h ← height p
+  let cw := Nat.min tw w
+  let ch := Nat.min th h
+  let (gx, gy) := gravity g
+  step p (fun x => C.imgCrop x (u (((w - cw) * gx + 500) / 1000)) (u (((h - ch) * gy + 500) / 1000)) (u cw) (u ch))
+
+/-- Coordinates may be negative, so they are kept, and go to C, 2²⁰ higher. -/
+def zero : Nat := 1048576
+
+/-- Puts the picture on a plain one of the given size, in the middle. -/
+def onto (p : Pic) (w h : Nat) (c : Color) : Co Unit := do
+  let old ← io p.get
+  let w0 ← width p
+  let h0 ← height p
+  let n ← io (C.imgBlank (u w) (u h) (u (((c.r * 256 + c.g) * 256 + c.b) * 256 + c.a)))
+  let n ← hold n
+  io (C.imgOver (u n) (u old) (u (zero + (w - w0) / 2)) (u (zero + (h - h0) / 2)) (u 1000))
+  io (C.imgFree (u old))
+  io (p.set n)
+
+def fits (p : Pic) (t : J) (tw th : Nat) : Co Unit := do
+  let w ← width p
+  let h ← height p
+  let small := w ≤ tw && h ≤ th
+  let (iw, ih) := inside w h tw th
+  match (t.getStr? "fit").getD "scale-down" with
+  | "scale-down" => if !small then sized p iw ih
+  | "contain" => sized p iw ih
+  | "squeeze" => sized p tw th
+  | "cover" => do
+    let (cw, ch) := covering w h tw th
+    sized p cw ch
+    crop p tw th (t.at_ "gravity")
+  | "crop" => do
+    let (cw, ch) := covering w h tw th
+    if !small then
+      if cw < w then sized p cw ch
+      crop p tw th (t.at_ "gravity")
+  | "pad" => do
+    let c ← color t "background"
+    sized p iw ih
+    onto p tw th c
+  | f => bailMsg s!"fit 不支援 {f}（scale-down、contain、cover、crop、pad、squeeze）"
+
+def resize (p : Pic) (t : J) : Co Unit := do
+  let tw ← side t "width"
+  let th ← side t "height"
+  let w ← width p
+  let h ← height p
+  match tw, th with
+  | none, none => return ()
+  | some a, some b => fits p t a b
+  | some a, none => fits p t a (scale h a w)
+  | none, some b => fits p t (scale w b h) b
+
+partial def turn (p : Pic) (n : Nat) : Co Unit := do
+  if n > 0 then
+    step p C.imgTurn
+    turn p (n - 1)
+
+def flip (p : Pic) (f : String) : Co Unit := do
+  if f != "" && f != "h" && f != "v" && f != "hv" && f != "vh" then bailMsg s!"flip 只能是 h、v、hv（{f}）"
+  if f.contains 'h' then step_ p (fun x => C.imgFlip x (u 0))
+  if f.contains 'v' then step_ p (fun x => C.imgFlip x (u 1))
+
+/-- The place of what is drawn: from one edge or the other, else the middle. -/
+def edgeAt (o : J) (near far : String) (size top : Nat) : Nat :=
+  match milli? o near, milli? o far with
+  | some a, _ => if a.neg then zero - a.n / 1000 else zero + a.n / 1000
+  | none, some b => (if b.neg then zero + b.n / 1000 else zero - b.n / 1000) + size - top
+  | none, none => zero + size / 2 - top / 2
+
+def fromB64 (s : String) (b : Buf) : Co Unit := scoped (fun t => do
+  io (t.put s)
+  needOk "圖片的資料不對" (C.b64Dec (u b.h) (u t.h) (u 0) (u nowhere)))
+
+def load (s : String) : Co Pic := scoped (fun b => do
+  fromB64 s b
+  let h ← decode b
+  io (IO.mkRef h))
+
+def draw (p : Pic) (o : J) : Co Unit := do
+  let t ← load (o.getStr "image")
+  let w ← width p
+  let h ← height p
+  let tw ← width t
+  let th ← height t
+  let top ← io t.get
+  step_ p (fun x => C.imgOver x (u top) (u (edgeAt o "left" "right" w tw)) (u (edgeAt o "top" "bottom" h th))
+    (u (level o "opacity" 1000 1000)))
+  io (C.imgFree (u top))
+
+def apply (p : Pic) (t : J) : Co Unit := do
+  let r := (match milli? t "rotate" with
+    | some m => if m.neg then (360000 - m.n % 360000) % 360000 else m.n % 360000
+    | none => 0)
+  if r % 90000 != 0 then bailMsg "rotate 只能是 0、90、180、270"
+  turn p (r / 90000)
+  flip p (t.getStr "flip")
+  resize p t
+  let b := (milli? t "blur").getD ⟨false, 0⟩
+  if (b.neg && b.n > 0) || b.n > 250000 then bailMsg "blur 要在 0 到 250 之間"
+  if b.n > 0 then step p (fun x => C.imgBlur x (u (b.n / 2)))
+  if t.has "brightness" || t.has "contrast" then
+    step_ p (fun x => C.imgTone x (u (level t "brightness" 1000 255000)) (u (level t "contrast" 1000 255000)))
+  if (t.at_ "overlay").isObj then draw p (t.at_ "overlay")
+
+/-- For the formats without transparency. -/
+def flat (p : Pic) (o : J) : Co Unit := do
+  let c ← color o "background"
+  let w ← width p
+  let h ← height p
+  onto p w h { c with a := 255 }
+
+def output (p : Pic) (o : J) (b : Buf) : Co Unit := do
+  let q := Nat.max 1 (Nat.min 100 (o.getNat "quality" 85))
+  let write := fun (kind : Nat) => step p (fun x => C.imgEncode x (u kind) (u q) (u b.h))
+  match o.getStr "format" with
+  | "image/png" => write 1
+  | "image/jpeg" => do
+    flat p o
+    write 2
+  | "image/webp" => write 3
+  | "image/gif" => write 4
+  | "rgb" => do
+    flat p o
+    write 5
+  | "rgba" => write 6
+  | "image/avif" => bailMsg "leecloud 的 Images 不能輸出 AVIF，請用 image/webp、image/jpeg 或 image/png"
+  | "" => bailMsg "output 要給 format"
+  | f => bailMsg s!"output 不支援格式 {f}"
+
+/-- `{ image, steps, output }`: the finished picture in `b`. -/
+def change (j : J) (b : Buf) : Co Unit := do
+  let p ← load (j.getStr "image")
+  for s in (j.at_ "steps").items do apply p s
+  output p (j.at_ "output") b
+
+/-! ## In its own process -/
+
+/-- `leecloud image-job <request> <result>`. -/
+def job (src dst : String) : Co Unit := scoped (fun b => do
+  match ← io (Fs.read? src) with
+  | none => bailMsg s!"讀不到 {src}"
+  | some t => do
+    let r ← io (J.parse t)
+    let j ← ofRes r
+    change j b
+    Fs.writeBuf dst b 384)
+
+/-- The server's side: the result and its type. -/
+def transform (dir : String) (j : J) : Co (Buf × String) := do
+  let id ← io (randomHex 8)
+  let src := s!"{dir}/image-{id}.json"
+  let dst := s!"{dir}/image-{id}.out"
+  let self ← io C.self
+  let t ← io j.text
+  Fs.write src t
+  let r ← (runCmd (Cmd.of [self, "image-job", src, dst]) "").attempt
+  io (Fs.remove src)
+  let (st, _, err) ← ofRes r
+  if st != 0 then
+    io (Fs.remove dst)
+    bailMsg (if err.trim.isEmpty then "圖片處理失敗" else err.trim)
+  let b ← io Buf.new
+  let ok ← io (C.readFile dst (u b.h))
+  io (Fs.remove dst)
+  if ok.val == 0 then bailMsg "圖片處理失敗"
+  let f := (j.at_ "output").getStr "format"
+  return (b, if f.startsWith "image/" then f else "application/octet-stream")
+
+end Images

@@ -5,12 +5,13 @@ of a Worker runs in Node.js processes.
 -/
 
 import Server
+import Images
 import Args
 import Remote
 import Init
 import Check
 
-def version : String := "0.1.0"
+def version : String := "0.2.0"
 
 def devOpts : List Opt := [
   ⟨"port", "", true, "監聽的埠（預設 8787）"⟩,
@@ -27,7 +28,30 @@ def devOpts : List Opt := [
   ⟨"memory-mb", "", true, "每個 Worker 程序的 JS heap 上限（MB）"⟩,
   ⟨"max-block-ms", "", true, "事件迴圈卡住超過幾毫秒就重開程序（0 = 不檢查）"⟩,
   ⟨"cache-mb", "", true, "閘道快取 Worker 回應的容量（MB）"⟩,
-  ⟨"admin-port", "", true, "開管理埠（/health、/metrics、log；只聽 127.0.0.1）"⟩]
+  ⟨"admin-port", "", true, "開管理埠（/health、/metrics、log；只聽 127.0.0.1）"⟩,
+  ⟨"s3-port", "", true, "R2 的 S3 相容 API（金鑰取自 LEECLOUD_S3_ACCESS_KEY_ID、LEECLOUD_S3_SECRET_ACCESS_KEY）"⟩,
+  ⟨"tls-cert", "", true, "HTTPS 的憑證（PEM）"⟩,
+  ⟨"tls-key", "", true, "HTTPS 的私鑰（PEM）"⟩,
+  ⟨"tls-port", "", true, "HTTPS 的埠（預設 8443）"⟩]
+
+/-- `--s3-port` with its keys from the environment. -/
+def devS3 (p : Parsed) : Co J := do
+  match ← p.nat? "s3-port" with
+  | none => return J.null
+  | some port => do
+    let id ← io (Fs.env? "LEECLOUD_S3_ACCESS_KEY_ID")
+    let secret ← io (Fs.env? "LEECLOUD_S3_SECRET_ACCESS_KEY")
+    match id, secret with
+    | some i, some s => return .obj [("port", .nat port), ("access_key_id", .str i), ("secret_access_key", .str s)]
+    | _, _ => raiseMsg "--s3-port 需要環境變數 LEECLOUD_S3_ACCESS_KEY_ID 和 LEECLOUD_S3_SECRET_ACCESS_KEY"
+
+def devTls (p : Parsed) : Co J := do
+  let port ← p.nat "tls-port" 8443
+  match p.get? "tls-cert", p.get? "tls-key" with
+  | some c, some k => return .obj [("port", .nat port), ("cert", .str c), ("key", .str k)]
+  | none, none => return J.null
+  | _, _ => raiseMsg "--tls-cert 和 --tls-key 要一起給"
+
 
 def devCfg (p : Parsed) : Co ServeCfg := do
   let port ← p.nat "port" 8787
@@ -44,7 +68,9 @@ def devCfg (p : Parsed) : Co ServeCfg := do
   let app : AppEntry := { path := p.arg 0 ".", port := some port, instances := inst, env := p.get? "env", d1Init := init,
     d1Migrate := p.has "d1-migrate", watch := !(p.has "no-watch"), sandbox := !(p.has "no-sandbox"), memoryMb := mem,
     maxBlockMs := block, cacheMb := cache }
-  return { stateDir := p.getD "state" ".leecloud", node := p.getD "node" "node", bind := p.getD "bind" (p.getD "ip" "127.0.0.1"),
+  let s3 ← devS3 p
+  let tls ← devTls p
+  return { s3 := s3, tls := tls, stateDir := p.getD "state" ".leecloud", node := p.getD "node" "node", bind := p.getD "bind" (p.getD "ip" "127.0.0.1"),
     shutdownTimeout := 10, admin := admin.map (fun p => { port := p }), apps := [app] }
 
 /-- A command: its name, what follows it, what it does, options, action. -/
@@ -145,6 +171,7 @@ def runMain (args : List String) : Co Unit := do
   | "help" :: _ => io (C.print help)
   | "--version" :: _ => io (C.print s!"leecloud {version}\n")
   | "-V" :: _ => io (C.print s!"leecloud {version}\n")
+  | ["image-job", src, dst] => Images.job src dst
   | name :: _ =>
     match findCommand args with
     | none =>

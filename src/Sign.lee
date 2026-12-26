@@ -1,0 +1,49 @@
+/-!
+AWS Signature V4, for both ends: the S3 API checks it, the replication and
+other clients make it.
+-/
+
+import Fs
+
+namespace Sign
+
+/-- Everything but letters, digits and `-_.~` in %XX; `/` too unless kept. -/
+def enc (s : String) (keepSlash : Bool) : IO String := C.pctEnc s (if keepSlash then "/" else "")
+
+def sha256 (s : String) : IO String := do
+  let h ← C.hashNew (u 256)
+  C.hashStr h s
+  C.hashHex h
+
+/-- HMAC-SHA256 with the key in `k`, which then holds the result. -/
+def step (k : Buf) (data : String) : IO Unit := withBuf (fun o => do
+  C.hmac (u k.h) data (u o.h)
+  k.clear
+  k.putAll o)
+
+/-- The hex signature. `scope`: date, region, service, `aws4_request`. -/
+def signature (secret : String) (scope : List String) (stamp canonical : String) : IO String := withBuf (fun k => do
+  let c ← sha256 canonical
+  k.put ("AWS4" ++ secret)
+  for p in scope do step k p
+  step k s!"AWS4-HMAC-SHA256\n{stamp}\n{"/".intercalate scope}\n{c}"
+  C.bufHex (u k.h))
+
+/-- The query, each part encoded, sorted. -/
+def canonicalQuery (q : List (String × String)) : IO String := do
+  let mut xs : List String := []
+  for (k, v) in q do
+    let a ← enc k false
+    let b ← enc v false
+    xs := (a ++ "=" ++ b) :: xs
+  return "&".intercalate (xs.mergeSort (fun a b => decide (a ≤ b)))
+
+/-- Blanks inside a header's value count once. -/
+def squeeze (s : String) : String := " ".intercalate ((s.splitOn " ").filter (fun w => !w.isEmpty))
+
+/-- The request as it is signed. `path` is already encoded. -/
+def canonical (method path query : String) (headers : List (String × String)) (payload : String) : String :=
+  let names := ";".intercalate (headers.map (·.1))
+  s!"{method}\n{path}\n{query}\n{String.join (headers.map (fun h => h.1 ++ ":" ++ h.2 ++ "\n"))}\n{names}\n{payload}"
+
+end Sign

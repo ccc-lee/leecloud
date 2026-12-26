@@ -11,7 +11,7 @@ leecloud 仿照 [rucloud](https://github.com/ccc-claude-opus/rucloud)（Rust）�
 | 版本 | 內容 | 驗收測試 | 狀態 |
 |---|---|---|---|
 | 0.1 | 閘道、靜態檔案、Worker、WebSocket、所有資料綁定、佇列、排程、Workflows、部署與管理 API、指令列 | runtime、platform、durable-sqlite、sockets、html-rewriter、data、dev、dx、check、deploy、ops、domain、dynamic、install、apps | ✓ |
-| 0.2 | S3 相容 API、HTTPS（自備憑證）與轉址、管理 API 走 HTTPS、Images | platform（S3）、edge、managed、compat | ○ |
+| 0.2 | S3 相容 API、HTTPS（自備憑證）與轉址、管理 API 走 HTTPS、Images | platform、edge、managed、compat、storage | ✓ |
 | 0.3 | ACME 自動憑證（TLS-ALPN-01、DNS-01 萬用字元、on-demand）、持續複寫與還原 | acme、replicate | ○ |
 | 0.4 | 作業系統層級的隔離（bubblewrap、cgroup、出口代理）、AI Gateway、native 程式 | isolation、sandbox、ai | ○ |
 | 0.5 | 使用說明（綁定、部署、和 Cloudflare 的差異）、Docker、安裝腳本 | 全部 | ○ |
@@ -43,9 +43,9 @@ leecloud 仿照 [rucloud](https://github.com/ccc-claude-opus/rucloud)（Rust）�
 | 管理 API、管理介面、metrics、health、log 與 tail | 0.1 | `Admin`、`Observe`、`web/` |
 | 指令列：dev、serve、init、types、check、d1、kv、r2、deploy、secret、versions、rollback、reload、purge、tail、analytics、backup、restore | 0.1 | `Main`、`Local`、`Remote`、`Init`、`Check` |
 | native 程式 `[[native]]` | 程式在 0.1，測試在 0.4 | `Native` |
-| R2 的 S3 相容 API | 0.2 | — |
-| HTTPS、HTTP 轉址、`[admin] host` | 0.2 | — |
-| Images（info、transform、draw、output） | 0.2 | — |
+| R2 的 S3 相容 API（SigV4、presigned、分段上傳、aws-chunked） | 0.2 | `S3`、`Sign` |
+| HTTPS、HTTP 轉址、`[admin] host` | 0.2 | `Tls`、`Server` |
+| Images（info、transform、draw、output） | 0.2 | `Images`、`native/img.c` |
 | ACME、萬用字元憑證 | 0.3 | — |
 | 持續複寫 `[replicate]`、`replica status` / `restore` | 0.3 | — |
 | 隔離 `[isolation]`、出口代理 | 0.4 | — |
@@ -74,4 +74,5 @@ leecloud 仿照 [rucloud](https://github.com/ccc-claude-opus/rucloud)（Rust）�
 * 一個執行緒跑整個伺服器（Worker 的 JavaScript 仍在各自的 Node 程序裡），SQLite 的操作直接在這個執行緒做。
 * 沒有 HTTP/2（rucloud 的 HTTPS 有）。需要時可以在前面放反向代理。
 * WebSocket 壓縮改用 SYNC_FLUSH 結尾，Node 內建的 WebSocket 用戶端連續收多則壓縮訊息才會正確。
+* 圖片在另一個程序裡處理：大圖不會卡住伺服器，格式有問題的圖也不會讓它當掉。WebP 有有損壓縮（rucloud 只有無損）。
 * 沒有收 rucloud 的 `sites/`（作者的個人網頁）。

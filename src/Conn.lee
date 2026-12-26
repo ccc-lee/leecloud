@@ -119,6 +119,12 @@ def splice (a b : Conn) : Co Unit := do
   let _ := rt
   if !(← io left.get) then bell.wait
 
+/-- The server's side of the TLS handshake. -/
+def acceptTls (c : Conn) (tls : Nat) : Co Unit := do
+  let _ ← io (C.connAcceptTls (u c.h) (u tls))
+  let _ ← c.drive (C.connHandshake (u c.h))
+  return ()
+
 end Conn
 
 /-- Accepts connections until the listener closes, each handled by `f` in

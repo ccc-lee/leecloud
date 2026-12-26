@@ -428,7 +428,8 @@ def originForm (t : String) : String :=
   else t
 
 structure ServerOpts where
-  tls : Bool
+  /-- The certificates (`C.tlsNew`), 0 for plain HTTP. -/
+  tls : Nat
   compress : Bool
   /-- Requests being handled, for the graceful shutdown. -/
   active : IO.Ref Nat
@@ -447,9 +448,7 @@ partial def serveConn (o : ServerOpts) (h : Req → Co Resp) (c : Conn) (peer : 
       let conn := (Headers.getD hs "connection" "").toLower
       let expects := (Headers.getD hs "expect" "").toLower == "100-continue"
       let told ← io (IO.mkRef (!expects))
-      let touched ← io (IO.mkRef false)
       let src : Source := ⟨fun b => do
-        io (touched.set true)
         if !(← io told.get) then
           io (told.set true)
           c.send "HTTP/1.1 100 Continue\r\n\r\n"
@@ -457,12 +456,14 @@ partial def serveConn (o : ServerOpts) (h : Req → Co Resp) (c : Conn) (peer : 
       io (o.active.add 1)
       let stopping ← io o.stop.isSet.get
       let keep := !stopping && (if ver == "HTTP/1.0" then conn == "keep-alive" else !(("close").isInfixOf conn))
-      let r ← (h ⟨m, path, query, hs, src, peer, o.tls, none⟩).attempt
+      let r ← (h ⟨m, path, query, hs, src, peer, o.tls != 0, none⟩).attempt
       let r ← (match r with
         | .ok r => pure r
         | .error e => io (Resp.ofErr e) : Co Resp)
       let size ← io (bodySize r.body)
-      let keep := keep && (ver != "HTTP/1.0" || size.isSome)
+      -- a body the client was never asked for may or may not come
+      let asked ← io told.get
+      let keep := keep && (asked || src.len == some 0) && (ver != "HTTP/1.0" || size.isSome)
       let coding := if o.compress then Headers.get? hs "accept-encoding" else none
       let out ← (writeResp c r (m == "HEAD") keep (ver == "HTTP/1.0") coding).attempt
       io (o.active.modify (· - 1))
@@ -473,12 +474,14 @@ partial def serveConn (o : ServerOpts) (h : Req → Co Resp) (c : Conn) (peer : 
         if !keep then return ()
         -- what the handler left of the body
         let clean ← (if src.len == some 0 then pure true else src.discard 262144)
-        if clean && (← io told.get) then serveConn o h c peer
+        if clean then serveConn o h c peer
     | _ => c.send "HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
 
 /-- Serves a listening socket. -/
 def serve (o : ServerOpts) (lfd : Nat) (h : Req → Co Resp) : Co Unit :=
-  acceptLoop lfd o.stop (serveConn o h)
+  acceptLoop lfd o.stop (fun c peer => do
+    if o.tls != 0 then c.acceptTls o.tls
+    serveConn o h c peer)
 
 /-! ## The client -/
 
