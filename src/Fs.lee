@@ -1,0 +1,189 @@
+/-!
+Files and paths. Failing operations are `Co`, with the reason in the error.
+-/
+
+import Rt
+
+/-- `why`, after `what`. -/
+def Err.under (e : Err) (what : String) : Err := ⟨e.code, what ++ ": " ++ e.msg⟩
+
+/-- Runs `x`; its failure says what was being done. -/
+def Co.context {α : Type} (x : Co α) (what : String) : Co α := do
+  match ← x.attempt with
+  | .ok a => return a
+  | .error e => raise (e.under what)
+
+def ofExcept {α : Type} (what : String) (r : Except String α) : Co α :=
+  match r with
+  | .ok a => pure a
+  | .error e => raiseMsg (what ++ ": " ++ e)
+
+/-- Fails with the C layer's last message when the call says 0. -/
+def needOk (what : String) (r : IO UInt64) : Co Unit := do
+  let v ← io r
+  if v.val == 0 then
+    let e ← io (cErr what)
+    bail e
+
+namespace Path'
+
+def join (a b : String) : String :=
+  if b.startsWith "/" then b
+  else if a.isEmpty || a == "." then b
+  else if a.endsWith "/" then a ++ b
+  else a ++ "/" ++ b
+
+def parent (p : String) : String :=
+  match p.lastIndexOf? "/" with
+  | some 0 => "/"
+  | some i => p.take i
+  | none => "."
+
+def name (p : String) : String :=
+  match p.lastIndexOf? "/" with
+  | some i => p.drop (i + 1)
+  | none => p
+
+/-- After the last dot of the file name, lower case. -/
+def ext (p : String) : String :=
+  let n := name p
+  match n.lastIndexOf? "." with
+  | some 0 => ""
+  | some i => (n.drop (i + 1)).toLower
+  | none => ""
+
+/-- Whether `p` is `root` or below it. -/
+def within (root p : String) : Bool := p == root || p.startsWith (if root.endsWith "/" then root else root ++ "/")
+
+/-- Has a `..` part. -/
+def climbs (p : String) : Bool := (p.splitOn "/").any (fun s => s == "..")
+
+end Path'
+
+namespace Fs
+
+/-- 0 missing, 1 file, 2 directory, 3 other. -/
+def kind (p : String) : IO Nat := do
+  let k ← C.stat p
+  pure k.val
+def exists_ (p : String) : IO Bool := do
+  let k ← kind p
+  pure (k != 0)
+def isFile (p : String) : IO Bool := do
+  let k ← kind p
+  pure (k == 1)
+def isDir (p : String) : IO Bool := do
+  let k ← kind p
+  pure (k == 2)
+
+/-- The absolute path without links, if it is there. -/
+def real? (p : String) : IO (Option String) := do
+  let r ← C.realpath (if p.isEmpty then "." else p)
+  pure (if r.isEmpty then none else some r)
+def realD (p : String) : IO String := do
+  let r ← real? p
+  pure (r.getD p)
+
+def read? (p : String) : IO (Option String) := withBuf (fun b => do
+  let ok ← C.readFile p (u b.h)
+  if ok.val == 0 then return none
+  let s ← b.text
+  return some s)
+
+def read (p : String) : Co String := scoped (fun b => do
+  needOk s!"讀不到 {p}" (C.readFile p (u b.h))
+  io b.text)
+
+def writeBuf (p : String) (b : Buf) (mode : Nat) : Co Unit :=
+  needOk s!"寫不了 {p}" (C.writeFile p (u b.h) (u mode))
+
+def write (p s : String) : Co Unit := scoped (fun b => do
+  io (b.put s)
+  writeBuf p b 420)
+
+partial def mkdirs (p : String) : Co Unit := do
+  if p.isEmpty || p == "/" || p == "." then return ()
+  if (← io (isDir p)) then return ()
+  mkdirs (Path'.parent p)
+  needOk s!"建不了資料夾 {p}" (C.mkdir p (u 493))
+
+def rename (a b : String) : Co Unit := needOk s!"無法把 {a} 改名成 {b}" (C.rename a b)
+
+/-- Writes a file whole: a temporary file first, then the name. -/
+def writeAtomic (p s : String) (mode : Nat) : Co Unit := do
+  mkdirs (Path'.parent p)
+  let tmp := p ++ ".tmp"
+  scoped (fun b => do
+    io (b.put s)
+    writeBuf tmp b mode)
+  let _ ← io (C.chmod tmp (u mode))
+  rename tmp p
+
+/-- A file only its owner can read. -/
+def writePrivate (p s : String) : Co Unit := writeAtomic p s 384
+
+/-- The entries of a directory, sorted: kind letter and name. -/
+def list (p : String) : IO (List (String × String)) := do
+  let t ← C.listDir p
+  let xs := (t.splitOn "\n").filter (fun s => !s.isEmpty)
+  return (xs.map (fun s => (s.drop 1, s.take 1))).mergeSort (fun a b => decide (a.1 ≤ b.1)) |>.map (fun p => (p.2, p.1))
+
+/-- The names in a directory, sorted. -/
+def names (p : String) : IO (List String) := do
+  let xs ← list p
+  return xs.map (·.2)
+
+partial def removeAll (p : String) : IO Unit := do
+  let xs ← list p
+  for (k, n) in xs do
+    let q := p ++ "/" ++ n
+    if k == "d" then removeAll q
+    else do
+      let _ ← C.unlink q
+      pure ()
+  let r ← C.rmdir p
+  if r.val == 0 then
+    let _ ← C.unlink p
+    pure ()
+
+def remove (p : String) : IO Unit := do
+  let _ ← C.unlink p
+  pure ()
+
+def copy (a b : String) : Co Unit := needOk s!"無法把 {a} 複製到 {b}" (C.copyFile a b)
+
+/-- Every file below `dir`, as paths relative to it; `skip` prunes by name. -/
+partial def walk (dir rel : String) (skip : String → Bool) : IO (List String) := do
+  let mut out : List String := []
+  let es ← list (Path'.join dir rel)
+  for (k, n) in es do
+    if !skip n then
+      let r := if rel.isEmpty then n else rel ++ "/" ++ n
+      if k == "d" then
+        let xs ← walk dir r skip
+        out := out ++ xs
+      else if k == "f" then out := out ++ [r]
+  return out
+
+def env? (k : String) : IO (Option String) := do
+  let h ← C.envHas k
+  if h.val == 0 then return none
+  let v ← C.env k
+  return some v
+
+end Fs
+
+/-! ## Messages on the terminal -/
+
+/-- `LEECLOUD_LOG`: error, warn, info (the default) or debug. -/
+def logLevel : IO Nat := do
+  let v ← C.env "LEECLOUD_LOG"
+  return if v == "error" then 0 else if v == "warn" then 1 else if v == "debug" then 3 else if v == "off" then 0 else 2
+
+def logAt (n : Nat) (tag m : String) : IO Unit := do
+  let l ← logLevel
+  if n ≤ l then C.print (tag ++ " " ++ m ++ "\n")
+
+def logInfo (m : String) : IO Unit := logAt 2 " INFO" m
+def logWarn (m : String) : IO Unit := logAt 1 " WARN" m
+def logError (m : String) : IO Unit := logAt 0 "ERROR" m

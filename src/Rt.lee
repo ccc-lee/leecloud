@@ -1,0 +1,411 @@
+/-!
+The runtime under everything else: byte buffers, tasks and the event loop.
+
+A `Co α` is a computation that may wait (for a socket, a timer, a child
+process) without stopping the others. It is written in continuation-passing
+style: a task that waits leaves its continuation in a table, and the loop
+(`Rt.run`) calls it when the descriptor is ready. One OS thread runs
+everything, so between two waits a task has the state for itself.
+A `Co` either gives a value or fails with an `Err`; `Co.attempt` catches.
+-/
+
+import C
+
+/-! ## Small helpers over the C layer -/
+
+abbrev u (n : Nat) : UInt64 := ⟨n⟩
+
+/-- The C layer's "no position". -/
+def nowhere : Nat := 281474976710655
+
+/-- A growable byte buffer (C memory: `free` it, or make it with `withBuf`). -/
+structure Buf where
+  h : Nat
+
+instance : Inhabited Buf := ⟨⟨0⟩⟩
+
+namespace Buf
+
+def new : IO Buf := do
+  let h ← C.bufNew
+  pure ⟨h.val⟩
+def free (b : Buf) : IO Unit := C.bufFree (u b.h)
+def len (b : Buf) : IO Nat := do
+  let n ← C.bufLen (u b.h)
+  pure n.val
+def clear (b : Buf) : IO Unit := C.bufClear (u b.h)
+def put (b : Buf) (s : String) : IO Unit := C.bufPutStr (u b.h) s
+def putNat (b : Buf) (n : Nat) : IO Unit := C.bufPutStr (u b.h) (toString n)
+def putByte (b : Buf) (n : Nat) : IO Unit := C.bufPutByte (u b.h) (u n)
+/-- Appends `n` bytes of `src` from `off` (which keeps them). -/
+def putBuf (b src : Buf) (off n : Nat) : IO Unit := C.bufPutBuf (u b.h) (u src.h) (u off) (u n)
+def putAll (b src : Buf) : IO Unit := C.bufPutBuf (u b.h) (u src.h) (u 0) (u nowhere)
+/-- Moves up to `n` bytes from the front of `src`; how many. -/
+def take (b src : Buf) (n : Nat) : IO Nat := do
+  let k ← C.bufMove (u b.h) (u src.h) (u n)
+  pure k.val
+def drop (b : Buf) (n : Nat) : IO Unit := C.bufDrop (u b.h) (u n)
+/-- Byte `i`, or 256 past the end. -/
+def get (b : Buf) (i : Nat) : IO Nat := do
+  let v ← C.bufGet (u b.h) (u i)
+  pure v.val
+def find? (b : Buf) (start : Nat) (s : String) : IO (Option Nat) := do
+  let v ← C.bufFind (u b.h) (u start) s
+  pure (if v.val == nowhere then none else some v.val)
+/-- `n` bytes from `off` as text (bad UTF-8 replaced). -/
+def str (b : Buf) (off n : Nat) : IO String := C.bufStr (u b.h) (u off) (u n)
+def text (b : Buf) : IO String := C.bufStr (u b.h) (u 0) (u nowhere)
+def raw (b : Buf) (off n : Nat) : IO String := C.bufRaw (u b.h) (u off) (u n)
+def lower (b : Buf) (off n : Nat) : IO String := C.bufLower (u b.h) (u off) (u n)
+def ofString (s : String) : IO Buf := do
+  let b ← Buf.new
+  b.put s
+  pure b
+
+end Buf
+
+/-- Runs `f` with a buffer that is freed afterwards. -/
+def withBuf {α : Type} (f : Buf → IO α) : IO α := do
+  let b ← Buf.new
+  let a ← f b
+  b.free
+  pure a
+
+/-- The first `some` that `f` gives. -/
+def List.findSome? {α β : Type} (xs : List α) (f : α → Option β) : Option β :=
+  match xs with
+  | [] => none
+  | x :: rest => match f x with
+    | some b => some b
+    | none => List.findSome? rest f
+
+/-- Without the characters `c` at the end. -/
+def String.dropRightWhile' (s : String) (c : Char) : String := String.mk (s.data.reverse.dropWhile (fun x => x == c)).reverse
+
+/-- The length in UTF-8. -/
+def String.byteLen (s : String) : Nat := s.data.foldl (fun n c =>
+  let v := c.toNat
+  n + (if v < 128 then 1 else if v < 2048 then 2 else if v < 65536 then 3 else 4)) 0
+
+def isTrue64 (x : UInt64) : Bool := x.val != 0
+
+/-- Wall-clock milliseconds since 1970. -/
+def nowMs : IO Nat := do
+  let n ← C.nowMs
+  pure n.val
+def nowSecs : IO Nat := do
+  let n ← C.nowMs
+  pure (n.val / 1000)
+/-- Microseconds of a clock that never goes back. -/
+def monoUs : IO Nat := do
+  let n ← C.monoUs
+  pure n.val
+def randomHex (bytes : Nat) : IO String := C.randomHex (u bytes)
+
+/-- Replaces the value by `f` of it; `f` gets the only reference, so arrays
+and maps change in place. -/
+def IO.Ref.update {α : Type} [Inhabited α] (r : IO.Ref α) (f : α → α) : IO Unit := do
+  let v ← r.get
+  r.set default
+  r.set (f v)
+
+def IO.Ref.add (r : IO.Ref Nat) (n : Nat) : IO Unit := do
+  let v ← r.get
+  r.set (v + n)
+
+/-! ## Errors -/
+
+/-- A failure: the HTTP status that reports it, and the message. -/
+structure Err where
+  code : Nat
+  msg : String
+
+instance : Inhabited Err := ⟨⟨500, "?"⟩⟩
+instance : ToString Err := ⟨fun e => e.msg⟩
+
+/-- An ordinary failure (400 for a bindings call). -/
+def fail (m : String) : Err := ⟨400, m⟩
+
+/-- The C layer's last message, after `what`. -/
+def cErr (what : String) : IO Err := do
+  let m ← C.err
+  pure (fail (what ++ "：" ++ m))
+
+/-- Results of synchronous code that can fail. -/
+abbrev Res (α : Type) := Except Err α
+
+/-! ## Timers: a skew heap ordered by time -/
+
+inductive Heap where
+  | nil
+  | node (at_ : Nat) (k : IO Unit) (l r : Heap)
+
+instance : Inhabited Heap := ⟨.nil⟩
+
+partial def Heap.merge : Heap → Heap → Heap
+  | .nil, b => b
+  | a, .nil => a
+  | .node t k l r, .node t' k' l' r' =>
+    if t ≤ t' then .node t k (Heap.merge r (.node t' k' l' r')) l
+    else .node t' k' (Heap.merge r' (.node t k l r)) l'
+
+/-! ## The event loop -/
+
+structure Rt where
+  /-- Continuations waiting for descriptors: `2 * fd` to read, `2 * fd + 1` to write. -/
+  waits : IO.Ref (Array (Option (IO Unit)))
+  ready : IO.Ref (List (IO Unit))
+  timers : IO.Ref Heap
+  /-- Tasks waiting for a child process to change. -/
+  child : IO.Ref (List (IO Unit))
+  /-- Called when the process is asked to stop. -/
+  onStop : IO.Ref (IO Unit)
+  quit : IO.Ref Bool
+
+/-- A computation that can wait and fail. -/
+def Co (α : Type) : Type := Rt → (Res α → IO Unit) → IO Unit
+
+def Co.pure {α : Type} (a : α) : Co α unfolding Co := fun _ k => k (.ok a)
+def Co.bind {α β : Type} (x : Co α) (f : α → Co β) : Co β unfolding Co :=
+  fun rt k => x rt (fun r => match r with
+    | .ok a => f a rt k
+    | .error e => k (.error e))
+
+instance : Monad Co := ⟨Co.pure, Co.bind⟩
+
+/-- Fails. -/
+def raise {α : Type} (e : Err) : Co α unfolding Co := fun _ k => k (.error e)
+def raiseMsg {α : Type} (m : String) : Co α := raise (fail m)
+/-- `raise` as a statement. -/
+def bail (e : Err) : Co Unit := raise e
+def bailMsg (m : String) : Co Unit := raise (fail m)
+
+instance {α : Type} : Inhabited (Co α) := ⟨raise ⟨500, "?"⟩⟩
+
+/-- Runs an `IO` action. -/
+def io {α : Type} (x : IO α) : Co α unfolding Co := fun _ k => do
+  let a ← x
+  k (.ok a)
+
+/-- Runs an `IO` action that can fail. -/
+def tryIO {α : Type} (x : IO (Res α)) : Co α unfolding Co := fun _ k => do
+  let r ← x
+  k r
+
+def ofRes {α : Type} (r : Res α) : Co α unfolding Co := fun _ k => k r
+
+/-- The outcome of `x`, failure included. -/
+def Co.attempt {α : Type} (x : Co α) : Co (Res α) unfolding Co := fun rt k =>
+  x rt (fun r => k (.ok r))
+
+/-- Runs `fin` after `x`, whether it fails or not. -/
+def Co.finally {α : Type} (x : Co α) (fin : IO Unit) : Co α unfolding Co := fun rt k =>
+  x rt (fun r => do
+    fin
+    k r)
+
+def theRt : Co Rt unfolding Co := fun rt k => k (.ok rt)
+
+/-- A buffer for the time of `f`. -/
+def scoped {α : Type} (f : Buf → Co α) : Co α := do
+  let b ← io Buf.new
+  (f b).finally b.free
+
+def Rt.push (rt : Rt) (k : IO Unit) : IO Unit := rt.ready.update (fun l => k :: l)
+
+def reportErr (r : Res Unit) : IO Unit := do
+  match r with
+  | .ok _ => pure ()
+  | .error e => C.eprint ("task: " ++ e.msg ++ "\n")
+
+/-- Starts `x` as a task of its own; `done` gets its outcome. -/
+def Rt.start (rt : Rt) (x : Co Unit) (done : Res Unit → IO Unit) : IO Unit unfolding Co :=
+  rt.push (x rt done)
+
+/-- Starts a task whose failure is ignored. -/
+def spawn (x : Co Unit) : Co Unit := do
+  let rt ← theRt
+  io (rt.start x (fun _ => pure ()))
+
+/-- Runs `k` in `ms` milliseconds. -/
+def Rt.after (rt : Rt) (ms : Nat) (k : IO Unit) : IO Unit := do
+  let now ← monoUs
+  rt.timers.update (fun h => h.merge (.node (now / 1000 + ms + 1) k .nil .nil))
+
+def sleepMs (ms : Nat) : Co Unit unfolding Co := fun rt k => rt.after ms (k (.ok ()))
+
+/-- Lets the other tasks run. -/
+def yield : Co Unit unfolding Co := fun rt k => rt.push (k (.ok ()))
+
+def setWait (i : Nat) (k : Option (IO Unit)) (a : Array (Option (IO Unit))) : Array (Option (IO Unit)) :=
+  if i < a.size then a.set! i k
+  else (a.append (Array.mkArray (i + 64 - a.size) none)).set! i k
+
+def Rt.takeWait (rt : Rt) (i : Nat) : IO (Option (IO Unit)) := do
+  let a ← rt.waits.get
+  match a.getD i none with
+  | none => pure none
+  | some k => do
+    rt.waits.set default
+    rt.waits.set (a.set! i none)
+    pure (some k)
+
+/-- Waits until the descriptor can be read (`w = 0`) or written (`w = 1`). -/
+def waitFd (fd w : Nat) : Co Unit unfolding Co := fun rt k => do
+  rt.waits.update (setWait (2 * fd + w) (some (k (.ok ()))))
+  C.want (u fd) (u (w + 1))
+
+/-- Wakes whoever waits on a descriptor that is about to close. -/
+def Rt.forget (rt : Rt) (fd : Nat) : IO Unit := do
+  C.unwant (u fd)
+  for i in [2 * fd, 2 * fd + 1] do
+    match ← rt.takeWait i with
+    | some k => rt.push k
+    | none => pure ()
+
+/-- Runs one continuation of an event. -/
+def Rt.fire (rt : Rt) (i : Nat) : IO Unit := do
+  match ← rt.takeWait i with
+  | some k => k
+  | none => pure ()
+
+partial def Rt.runTimers (rt : Rt) (now : Nat) : IO Unit := do
+  let h ← rt.timers.get
+  match h with
+  | .nil => pure ()
+  | .node t k l r =>
+    if t ≤ now then
+      rt.timers.set (l.merge r)
+      k
+      rt.runTimers now
+    else pure ()
+
+partial def runList : List (IO Unit) → IO Unit
+  | [] => pure ()
+  | k :: ks => do
+    k
+    runList ks
+
+partial def Rt.events (rt : Rt) (i n : Nat) : IO Unit := do
+  if i < n then
+    let e ← C.event (u i)
+    let fd := e.val / 4
+    if e.val % 2 == 1 then rt.fire (2 * fd)
+    if e.val / 2 % 2 == 1 then rt.fire (2 * fd + 1)
+    rt.events (i + 1) n
+
+partial def Rt.signals (rt : Rt) : IO Unit := do
+  let s ← C.signalNext
+  if s.val == 0 then pure ()
+  else do
+    if s.val == 2 then
+      let l ← rt.child.get
+      rt.child.set []
+      for k in l do
+        rt.push k
+    else
+      let k ← rt.onStop.get
+      k
+    rt.signals
+
+partial def Rt.loop (rt : Rt) : IO Unit := do
+  let q ← rt.quit.get
+  if q then pure ()
+  else do
+    let l ← rt.ready.get
+    rt.ready.set []
+    runList l.reverse
+    let now ← monoUs
+    rt.runTimers (now / 1000)
+    let l ← rt.ready.get
+    let h ← rt.timers.get
+    let q ← rt.quit.get
+    let ms := if q then 0 else if l.isEmpty then (match h with
+      | .nil => 60000
+      | .node t _ _ _ => t - now / 1000) else 0
+    let n ← C.poll (u ms)
+    rt.events 0 n.val
+    rt.loop
+
+partial def signalTask (fd : Nat) : Co Unit := do
+  waitFd fd 0
+  let rt ← theRt
+  io rt.signals
+  signalTask fd
+
+/-- Runs `main` to its end (or until `quit`); its failure is the result. -/
+def runCo (main : Co Unit) : IO (Res Unit) unfolding Co := do
+  C.ignoreSigpipe
+  let fd ← C.signals
+  let waits ← IO.mkRef (Array.mkArray 256 none)
+  let ready ← IO.mkRef []
+  let timers ← IO.mkRef Heap.nil
+  let child ← IO.mkRef []
+  let onStop ← IO.mkRef (IO.exit 130)
+  let quit ← IO.mkRef false
+  let rt : Rt := ⟨waits, ready, timers, child, onStop, quit⟩
+  let out : IO.Ref (Res Unit) ← IO.mkRef (.ok ())
+  signalTask fd.val rt (fun _ => pure ())
+  rt.push (main rt (fun r => do
+    out.set r
+    quit.set true))
+  rt.loop
+  out.get
+
+/-! ## Waiting for each other -/
+
+/-- Tasks waiting for something to happen. -/
+abbrev Bell := IO.Ref (List (IO Unit))
+
+def Bell.new : IO Bell := IO.mkRef []
+def Bell.wait (b : Bell) : Co Unit unfolding Co := fun _ k => b.update (fun l => k (.ok ()) :: l)
+/-- Wakes every task waiting on the bell. -/
+def Rt.ring (rt : Rt) (b : Bell) : IO Unit := do
+  let l ← b.get
+  b.set []
+  for k in l do
+    rt.push k
+def ring (b : Bell) : Co Unit := do
+  let rt ← theRt
+  io (rt.ring b)
+
+/-- `x`, or `none` when it takes longer than `ms`. `x` keeps running; its
+outcome is then dropped. -/
+def timeout {α : Type} (ms : Nat) (x : Co α) : Co (Option α) unfolding Co := fun rt k => do
+  let over ← IO.mkRef false
+  rt.after ms (do
+    if !(← over.get) then
+      over.set true
+      k (.ok none))
+  x rt (fun r => do
+    if !(← over.get) then
+      over.set true
+      match r with
+      | .ok a => k (.ok (some a))
+      | .error e => k (.error e))
+
+/-- A flag that tasks can wait for: once set it stays set. -/
+structure Stop where
+  isSet : IO.Ref Bool
+  bell : Bell
+
+def Stop.new : IO Stop := do
+  let s ← IO.mkRef false
+  let b ← Bell.new
+  pure ⟨s, b⟩
+def Rt.setStop (rt : Rt) (s : Stop) : IO Unit := do
+  s.isSet.set true
+  rt.ring s.bell
+def Stop.set (s : Stop) : Co Unit := do
+  let rt ← theRt
+  io (rt.setStop s)
+/-- Sleeps; true when the flag was set meanwhile. -/
+def Stop.sleep (s : Stop) (ms : Nat) : Co Bool := do
+  if (← io s.isSet.get) then return true
+  let _ ← timeout ms s.bell.wait
+  io s.isSet.get
+
+/-- Waits for the bell, at most `ms`. -/
+def Bell.waitMs (b : Bell) (ms : Nat) : Co Unit := do
+  let _ ← timeout ms b.wait
+  return ()

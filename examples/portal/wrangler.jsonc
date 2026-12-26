@@ -1,0 +1,7 @@
+// portal：leecloud.cc 的首頁：主打 rupm 與作者頁，下面列出範例應用（只有靜態檔案）
+// 連結依目前的網域產生：leecloud.cc → https://myshop.leecloud.cc/；portal.localhost:8700 → http://myshop.localhost:8700/
+{
+  "name": "portal",
+  "compatibility_date": "2025-11-01",
+  "assets": { "directory": "./public" }
+}

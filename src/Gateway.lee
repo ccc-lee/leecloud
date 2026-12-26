@@ -1,0 +1,247 @@
+/-!
+The gateway: a request goes to a static file, to the cache or to a Worker
+process, streaming both ways. Also the calls leecloud makes to a Worker
+itself (queues, schedules, alarms).
+-/
+
+import App
+
+/-- Headers that belong to one connection. -/
+def hopByHop : List String := ["connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer",
+  "transfer-encoding", "upgrade", "proxy-connection"]
+
+def isUpgrade (hs : Headers) : Bool := (Headers.getD hs "upgrade" "").toLower == "websocket"
+
+def hasBody (hs : Headers) : Bool := (Headers.get? hs "content-length").isSome || (Headers.get? hs "transfer-encoding").isSome
+
+/-- JSON whose texts are plain ASCII (for a header). -/
+def asciiJson (s : String) : String :=
+  if s.all (fun c => c.toNat < 128) then s
+  else String.join (s.data.map (fun c =>
+    let n := c.toNat
+    let hex := fun (v : Nat) => "\\u" ++ (let h := String.mk (Nat.toDigits 16 v); String.replicate (4 - h.length) '0' ++ h)
+    if n < 128 then String.mk [c]
+    else if n < 65536 then hex n
+    else hex (0xD800 + (n - 65536) / 1024) ++ hex (0xDC00 + (n - 65536) % 1024)))
+
+/-- The request's headers for the Worker. `x-leecloud-*` from outside is
+dropped, so that nobody can fake an internal call. -/
+def workerHeaders (hs : Headers) (extra : Headers) : Headers :=
+  hs.filter (fun p => !(hopByHop.contains p.1) && p.1 != "host" && p.1 != "content-length" && !(p.1.startsWith "x-leecloud-")
+    && !(extra.any (fun e => e.1 == p.1))) ++ extra
+
+/-- A WebSocket request passed on: the answer's head, then the bytes both ways. -/
+def tunnel (w : Conn) (req : Req) (target host : String) (hs : Headers) (gauge : Option (IO.Ref Nat)) : Co Resp := do
+  io (do
+    w.out.put s!"{req.method} {target} HTTP/1.1\r\nhost: {host}\r\nconnection: Upgrade\r\nupgrade: {Headers.getD req.headers "upgrade" "websocket"}\r\n"
+    for (k, v) in hs do
+      if k != "content-length" then w.out.put s!"{k}: {v}\r\n"
+    w.out.put "\r\n")
+  let r ← (do
+    w.flush
+    readReply w req.method : Co Reply).attempt
+  match r with
+  | .error e => do
+    w.close
+    raise e
+  | .ok r => do
+    if r.status != 101 then
+      return ⟨r.status, r.headers.filter (fun p => !(hopByHop.contains p.1)), .stream r.body w.close, none, false⟩
+    return ⟨101, r.headers, .none, some (fun c => do
+      match gauge with
+      | some g => io (g.add 1)
+      | none => pure ()
+      let _ ← (w.splice c).attempt
+      match gauge with
+      | some g => io (g.modify (fun n => n - 1))
+      | none => pure ()), false⟩
+
+def noWorker (a : App) : Err := ⟨502, s!"{a.name} 沒有 Worker"⟩
+
+/-- Sends a request to one of the Worker processes. `target`: the path it gets.
+`external`: from a visitor (counted as an open WebSocket). -/
+def forward (a : App) (affinity : Option Nat) (req : Req) (target : String) (extra : Headers) (external : Bool) : Co Resp := do
+  match a.pool with
+  | none => raise (noWorker a)
+  | some p => do
+    let hs := workerHeaders req.headers extra
+    if isUpgrade req.headers then
+      let x ← p.pick affinity
+      let done : Co Unit := io x.leave
+      let r ← (do
+        let w ← dialUnix x.sock
+        tunnel w req target "worker" hs (if external then some a.shared.metrics.websockets else none) : Co Resp).attempt
+      match r with
+      | .error e => do
+        done
+        raise e
+      | .ok r => return { r with
+          body := (match r.body with
+            | .stream s f => .stream s (do
+              f
+              done)
+            | b => b),
+          upgrade := r.upgrade.map (fun f => fun c => (f c).after done) }
+    else do
+      let (r, fin) ← p.request affinity req.method target hs (if hasBody req.headers then some req.body else none)
+      return ⟨r.status, r.headers.filter (fun h => !(hopByHop.contains h.1)), .stream r.body fin, none, false⟩
+
+/-- An event for the Worker (`queue`, `scheduled`, `alarm`, …): JSON there and back. -/
+def invokeOn (a : App) (affinity : Option Nat) (kind : String) (body : J) (extra : Headers) : Co J := do
+  match a.pool with
+  | none => raise (noWorker a)
+  | some p => do
+    let t ← io body.text
+    let src ← io (textSource t)
+    let (r, fin) ← p.request affinity "POST" ("/__leecloud/" ++ kind)
+      ([("x-leecloud-kind", kind), ("x-leecloud-token", a.shared.token), ("content-type", "application/json")] ++ extra) (some src)
+    let s ← (r.body.text).attempt
+    fin
+    let s ← ofRes s
+    let v ← io (J.parseD s)
+    if r.status < 200 || r.status > 299 then bailMsg s!"{kind} 事件失敗（{r.status}）：{v.getStr "error"}"
+    return v
+
+def invoke (a : App) (kind : String) (body : J) : Co J := invokeOn a none kind body []
+
+/-- `a=1&b=2`, decoded. -/
+def queryParams (q : String) : IO (List (String × String)) := do
+  let mut out : List (String × String) := []
+  for kv in q.splitOn "&" do
+    if !kv.isEmpty then
+      let (k, v) := match kv.indexOf? "=" with
+        | some i => (kv.take i, kv.drop (i + 1))
+        | none => (kv, "")
+      let k ← C.pctDec k (u 1)
+      let v ← C.pctDec v (u 1)
+      out := (k, v) :: out
+  return out.reverse
+
+def notFound : Resp := Resp.empty 404
+
+/-- `wrangler dev --test-scheduled`: runs the scheduled handler by hand. -/
+def runScheduled (a : App) (req : Req) : Co Resp := do
+  let ps ← io (queryParams (req.query.getD ""))
+  let now ← io nowMs
+  match ← (invoke a "scheduled" (.obj [("cron", .str ((ps.lookup "cron").getD "")), ("scheduledTime", J.nat now)])).attempt with
+  | .ok _ => return Resp.text 200 "Ran scheduled event\n"
+  | .error e => return Resp.text 500 (e.msg ++ "\n")
+
+/-- The static part: `none` when the Worker has to answer. -/
+def tryAssets (a : App) (req : Req) : IO (Option Resp) := do
+  match a.assets with
+  | none => return none
+  | some s => do
+    if a.pool.isSome && s.workerFirst req.path then return none
+    if a.pool.isNone then
+      let r ← s.serve req.method req.path req.headers
+      return some (r.getD notFound)
+    if req.method != "GET" && req.method != "HEAD" then return none
+    match ← s.resolve req.path with
+    | some f => s.fileResp f 200 (req.method == "HEAD") req.headers
+    | none => match ← s.fallback req.path req.headers with
+      | some (f, 200) => s.fileResp f 200 (req.method == "HEAD") req.headers
+      | _ => return none
+
+/-- Reads the body while it fits; false when it is longer than `limit`. -/
+partial def fillUpTo (s : Source) (b : Buf) (limit : Nat) : Co Bool := do
+  let more ← s.next b
+  let n ← io b.len
+  if n > limit then return false
+  if more then fillUpTo s b limit else return true
+
+/-- Keeps a response in the edge cache when it may, and says so. -/
+def cacheResp (a : App) (st : Store) (key : String) (r : Resp) : Co Resp := do
+  io (a.shared.cache.misses.add 1)
+  match ttlOf r.status r.headers, r.body with
+  | some ttl, .stream s fin => do
+    let b ← io Buf.new
+    match ← (fillUpTo s b st.maxEntry).attempt with
+    | .ok true => do
+      fin
+      let hs := keptHeaders r.headers
+      let copy ← io (do
+        let c ← Buf.new
+        c.putAll b
+        return c)
+      let _ ← io (st.put key r.status hs copy ttl)
+      return ⟨r.status, hs ++ [("cf-cache-status", "MISS")], .buf b, none, false⟩
+    | _ => do
+      -- too long: what was read goes first, the rest streams
+      let sent ← io (IO.mkRef false)
+      let chained : Source := ⟨fun out => do
+        if (← io sent.get) then s.next out
+        else io (do
+          sent.set true
+          out.putAll b
+          b.free
+          return true), s.len⟩
+      return ⟨r.status, r.headers ++ [("cf-cache-status", "BYPASS")], .stream chained fin, none, false⟩
+  | _, _ => return r.with_ "cf-cache-status" "BYPASS"
+
+def hostOf (req : Req) : String := Headers.getD req.headers "host" "localhost"
+
+/-- What the Worker is told about the visitor. -/
+def visitorHeaders (a : App) (req : Req) : IO Headers := do
+  let (client, proto) ← a.trusted.resolve req.peer req.headers
+  let scheme := if req.tls then "https" else proto.getD "http"
+  let fwd := ", ".intercalate (Headers.all req.headers "x-forwarded-for")
+  let fwd := if client != req.peer && !fwd.isEmpty then fwd ++ ", " ++ req.peer else client
+  return [("x-leecloud-url", s!"{scheme}://{hostOf req}{req.target}"), ("cf-connecting-ip", client), ("x-real-ip", client),
+    ("x-forwarded-proto", scheme), ("x-forwarded-for", fwd)]
+    ++ (match req.props with
+      | some p => [("x-leecloud-props", asciiJson p)]
+      | none => [])
+
+/-- The edge cache, for a request it may answer: GET, no `Authorization`, no
+WebSocket, no `props`. -/
+def edgeStore (a : App) (req : Req) : Option Store :=
+  if req.props.isNone && req.method == "GET" && (Headers.get? req.headers "authorization").isNone && !(isUpgrade req.headers) then
+    a.shared.cache.edge
+  else none
+
+def lookupIn (st : Option Store) (key : String) : IO (Option (Entry × Nat)) :=
+  match st with
+  | some s => s.get key
+  | none => pure none
+
+def route (a : App) (req : Req) : Co Resp := do
+  if req.path.startsWith "/__leecloud" then return notFound
+  if a.dev && req.path == "/__scheduled" then
+    let r ← runScheduled a req
+    return r
+  let st ← io (tryAssets a req)
+  if st.isSome then return st.getD notFound
+  if a.pool.isNone then return notFound
+  let extra ← io (visitorHeaders a req)
+  let store := edgeStore a req
+  let key := hostOf req ++ req.target
+  match ← io (lookupIn store key) with
+  | some (e, age) => do
+    io (a.shared.cache.hits.add 1)
+    return e.resp age "HIT"
+  | none => do
+    match ← (forward a none req req.target extra true).attempt with
+    | .error e => return Resp.text 502 s!"leecloud：Worker 沒有回應：{e.msg}\n"
+    | .ok r => match store with
+      | some s => cacheResp a s key r
+      | none => return r
+
+/-- Answers a request to the app, counts it and logs it. -/
+def handleReq (a : App) (req : Req) : Co Resp := do
+  let t0 ← io monoUs
+  let m := a.shared.metrics
+  io (m.inflight.add 1)
+  let r ← (route a req).attempt
+  let r ← (match r with
+    | .ok r => pure r
+    | .error e => pure (Resp.text 500 s!"leecloud：{e.msg}\n") : Co Resp)
+  io (do
+    m.inflight.modify (fun n => n - 1)
+    let t1 ← monoUs
+    let us := t1 - t0
+    m.request (if r.asset then "asset" else "worker") r.status us
+    let line := s!"{req.method} {req.path} {r.status} {tenths (us / 100)}ms"
+    logInfo s!"[{a.name}] {line}"
+    a.push "request" line false)
+  return r

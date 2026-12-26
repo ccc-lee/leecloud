@@ -1,0 +1,473 @@
+/-!
+The bindings API: what `env.DB`, `env.KV`, `env.BUCKET` … of a Worker talk to.
+It listens on a Unix socket; every call carries the app's token.
+-/
+
+import Registry
+import Queues
+import Workflows
+import Analytics
+import Email
+import Ai
+
+structure Hub where
+  apps : Registry
+  queues : Queues
+  analytics : Analytics
+  mailer : Mailer
+  ai : Ai
+  /-- `env.IMAGES`: information about a picture, and changing one. -/
+  imageInfo : Buf → Co J
+  imageChange : J → Co (Buf × String)
+
+/-- A call: the app, what follows its name in the path, the query. -/
+structure Call where
+  hub : Hub
+  app : App
+  req : Req
+  q : List (String × String)
+
+def missing (what : String) : Err := ⟨404, s!"找不到 {what}"⟩
+
+namespace Call
+
+def arg (c : Call) (k : String) : Option String := c.q.lookup k
+def argD (c : Call) (k d : String) : String := (c.q.lookup k).getD d
+def argNat (c : Call) (k : String) : Option Nat := (c.q.lookup k).bind String.toNat?
+
+def json (c : Call) : Co J := c.req.body.json
+
+/-- The whole body; the caller frees it. -/
+def bytes (c : Call) : Co Buf := do
+  let b ← io Buf.new
+  match ← (c.req.body.readInto b bigLimit).attempt with
+  | .ok _ => return b
+  | .error e => do
+    io b.free
+    raise e
+
+end Call
+
+def reply (j : J) : Co Resp := io (Resp.json 200 j)
+def done204 : Co Resp := pure (Resp.empty 204)
+
+/-- A header that holds percent-encoded JSON. -/
+def headerJson (hs : Headers) (k : String) : IO J := do
+  match Headers.get? hs k with
+  | none => return .null
+  | some v => do
+    let t ← C.pctDec v (u 0)
+    J.parseD t
+
+def encoded (j : J) : IO String := do
+  let t ← j.text
+  C.pctEnc t ""
+
+/-! ## D1 and KV -/
+
+def bufResp (b : Buf) : Resp := ⟨200, [("content-type", "application/json")], .buf b, none, false⟩
+
+def d1Call (c : Call) (binding op : String) : Co Resp := do
+  match c.app.d1.lookup binding with
+  | none => raise (missing s!"D1 綁定 {binding}")
+  | some d => do
+    let j ← c.json
+    let out ← io Buf.new
+    let r ← (match op with
+      | "query" => D1.query d (j.getStr "sql") (j.at_ "params").items out
+      | "batch" => D1.batch d (j.at_ "statements").items out
+      | "exec" => D1.exec d (j.getStr "sql") out
+      | _ => raiseMsg s!"不支援的 D1 操作 {op}" : Co Unit).attempt
+    match r with
+    | .ok _ => return bufResp out
+    | .error e => do
+      io out.free
+      raise e
+
+def kvGet (c : Call) (ns : String) : Co Resp := do
+  match ← Kv.get c.app.kv ns (c.argD "key" "") with
+  | none => return Resp.empty 404
+  | some e => do
+    let m ← io (match e.metadata with
+      | some t => (do
+        let x ← C.pctEnc t ""
+        return [("x-kv-metadata", x)])
+      | none => pure [])
+    let x := match e.expiration with
+      | some n => [("x-kv-expiration", toString n)]
+      | none => []
+    return ⟨200, [("content-type", "application/octet-stream")] ++ m ++ x, .buf e.value, none, false⟩
+
+def kvPut (c : Call) (ns : String) : Co Resp := do
+  let key := c.argD "key" ""
+  if key.isEmpty then bailMsg "KV 的 key 不能是空的"
+  if key.byteLen > 512 then bailMsg "KV 的 key 最長 512 bytes"
+  let now ← io nowSecs
+  let exp := match c.argNat "expiration" with
+    | some n => some n
+    | none => (c.argNat "expiration_ttl").map (fun t => now + t)
+  let b ← c.bytes
+  let r ← (Kv.put c.app.kv ns key b (c.arg "metadata") exp).attempt
+  io b.free
+  ofRes r
+  done204
+
+def kvCall (c : Call) (ns : String) : Co Resp := do
+  match c.req.method with
+  | "GET" => kvGet c ns
+  | "PUT" => kvPut c ns
+  | "DELETE" => do
+    Kv.delete c.app.kv ns (c.argD "key" "")
+    done204
+  | _ => return Resp.empty 405
+
+/-! ## R2 -/
+
+/-- `onlyIf`: whether the object there now lets the write go on. -/
+def r2Allows (cond : J) (head : Option J) : Bool :=
+  let etag := head.map (fun h => h.getStr "etag")
+  let up := head.bind (fun h => h.getNat? "uploaded")
+  let clean := fun (k : String) => (cond.getStr? k).map (fun s => s.replace "\"" "")
+  let e1 := match clean "etagMatches" with
+    | some w => etag == some w
+    | none => true
+  let e2 := match clean "etagDoesNotMatch" with
+    | some w => etag != some w
+    | none => true
+  let t1 := match cond.getNat? "uploadedBefore", up with
+    | some t, some u => decide (u < t)
+    | some _, none => false
+    | none, _ => true
+  let t2 := match cond.getNat? "uploadedAfter", up with
+    | some t, some u => decide (u > t)
+    | some _, none => false
+    | none, _ => true
+  e1 && e2 && t1 && t2
+
+/-- The piece of `size` bytes that a range asks for: offset and length. -/
+def r2Range (c : Call) (size : Nat) : Nat × Nat :=
+  match c.argNat "suffix" with
+  | some s => (size - s, Nat.min s size)
+  | none =>
+    let o := Nat.min ((c.argNat "offset").getD 0) size
+    (o, Nat.min ((c.argNat "length").getD (size - o)) (size - o))
+
+/-- `len` bytes of a file as a response. -/
+def fileBody (path : String) (off len : Nat) : Co Body := do
+  let fd ← io (C.openFd path (u 0) (u 0))
+  if fd.val == 0 then
+    let e ← io (cErr s!"讀不到 {path}")
+    bail e
+  let s ← io (fileSource (fd.val - 1) off len)
+  return .stream s (io (C.fdClose (u (fd.val - 1))))
+
+def r2Get (c : Call) (r : R2) (bucket : String) : Co Resp := do
+  let key := c.argD "key" ""
+  match ← r.head bucket key with
+  | none => return Resp.empty 404
+  | some meta_ => do
+    let size := meta_.getNat "size" 0
+    let (off, len) := r2Range c size
+    let p ← io (r.filePath bucket key)
+    let body ← fileBody p off len
+    let m ← io (encoded meta_)
+    let range := if off != 0 || len != size then [("x-r2-range", s!"{off},{len}")] else []
+    return ⟨200, [("content-type", "application/octet-stream"), ("x-r2-object", m)] ++ range, body, none, false⟩
+
+def r2Put (c : Call) (r : R2) (bucket : String) : Co Resp := do
+  let key := c.argD "key" ""
+  if key.isEmpty then bailMsg "R2 的 key 不能是空的"
+  let opts ← io (headerJson c.req.headers "x-r2-put")
+  let tmp ← io r.tmpPath
+  let got ← receive c.req.body tmp
+  let cond := opts.at_ "onlyIf"
+  let head ← (if cond.isObj then r.head bucket key else pure none)
+  if cond.isObj && !(r2Allows cond head) then
+    io (Fs.remove tmp)
+    reply .null
+  else do
+    let o ← r.commit bucket key tmp got.size got.md5 (R2.asObj (opts.at_ "httpMetadata")) (R2.asObj (opts.at_ "customMetadata"))
+    notifyR2 c.hub.queues c.app bucket "PutObject" key o
+    reply o
+
+def r2Delete (c : Call) (r : R2) (bucket : String) (keys : List String) : Co Resp := do
+  for k in keys do
+    r.delete1 bucket k
+    notifyR2 c.hub.queues c.app bucket "DeleteObject" k .null
+  done204
+
+def mpuCall (c : Call) (r : R2) (bucket op : String) : Co Resp := do
+  match op with
+  | "create" => do
+    let j ← c.json
+    let key := j.getStr "key"
+    if key.isEmpty then bailMsg "R2 的 key 不能是空的"
+    let id ← r.createUpload bucket key (R2.asObj (j.at_ "httpMetadata")) (R2.asObj (j.at_ "customMetadata"))
+    reply (.obj [("uploadId", .str id)])
+  | "part" => do
+    let id := c.argD "uploadId" ""
+    let n := (c.argNat "partNumber").getD 0
+    let up ← r.upload id
+    if up.map (·.1) != some bucket then bail (missing s!"multipart upload {id}")
+    let tmp ← io r.tmpPath
+    let got ← receive c.req.body tmp
+    r.commitPart id n tmp got.size got.md5
+    reply (.obj [("partNumber", J.nat n), ("etag", .str got.md5)])
+  | "complete" => do
+    let j ← c.json
+    let parts := (j.at_ "parts").items.map (fun p => (p.getNat "partNumber" 0, p.getStr "etag"))
+    let o ← r.completeUpload (j.getStr "uploadId") parts
+    notifyR2 c.hub.queues c.app bucket "CompleteMultipartUpload" (o.getStr "key") o
+    reply o
+  | "abort" => do
+    let j ← c.json
+    r.abortUpload (j.getStr "uploadId")
+    done204
+  | _ => return notFound
+
+def r2Call (c : Call) (binding : String) (rest : List String) : Co Resp := do
+  match (Wrangler.r2s c.app.cfg).find? (fun b => b.getStr "binding" == binding) with
+  | none => raise (missing s!"R2 綁定 {binding}")
+  | some b => do
+    let bucket := Wrangler.bucketName b
+    let r ← c.app.r2Store
+    match rest, c.req.method with
+    | ["object"], "GET" => r2Get c r bucket
+    | ["object"], "PUT" => r2Put c r bucket
+    | ["object"], "DELETE" => r2Delete c r bucket [c.argD "key" ""]
+    | ["head"], _ => do
+      match ← r.head bucket (c.argD "key" "") with
+      | some o => reply o
+      | none => return Resp.empty 404
+    | ["list"], _ => do
+      let j ← r.list bucket (c.argD "prefix" "") ((c.argNat "limit").getD 1000) (c.argD "cursor" "") (c.argD "delimiter" "")
+      reply j
+    | ["delete"], _ => do
+      let j ← c.json
+      r2Delete c r bucket (j.getStrs "keys")
+    | ["mpu", op], _ => mpuCall c r bucket op
+    | _, _ => return notFound
+
+/-! ## Queues, limits, Durable Objects -/
+
+def queueCall (c : Call) (queue : String) : Co Resp := do
+  -- only the queues the app is a producer of
+  if !((Wrangler.producers c.app.cfg).any (fun p => p.getStr "queue" == queue)) then
+    bail ⟨403, s!"{c.app.name} 沒有佇列 {queue} 的生產者綁定"⟩
+  let j ← c.json
+  let n ← c.hub.queues.send queue (j.at_ "messages").items
+  reply (.obj [("sent", J.nat n)])
+
+def limitCall (c : Call) (binding : String) : Co Resp := do
+  let j ← c.json
+  let key ← io (match j.at_ "key" with
+    | .str s => pure s
+    | k => k.text)
+  match ← io (c.app.rateLimit binding key) with
+  | some ok => reply (.obj [("success", .bool ok)])
+  | none => raise (missing s!"限流綁定 {binding}")
+
+/-- `stub.fetch()` and `stub.method()`, on the process that owns the object. -/
+def doCall (c : Call) (ns id op : String) : Co Resp :=
+  forward c.app (some (App.affinity id)) c.req "/__leecloud/do"
+    [("x-leecloud-kind", "do"), ("x-leecloud-token", c.app.shared.token), ("x-leecloud-do-ns", ns), ("x-leecloud-do-op", op),
+     ("x-leecloud-do-url", Headers.getD c.req.headers "x-leecloud-do-url" "http://do/"), ("x-leecloud-do-id", id)] false
+
+/-! ## Mail, pictures, vectors, AI -/
+
+def emailCall (c : Call) (binding : String) : Co Resp := do
+  match (Wrangler.list c.app.cfg "send_email").find? (fun e => e.getStr "name" == binding) with
+  | none => raise (missing s!"send_email 綁定 {binding}")
+  | some b => do
+    if !c.app.emailAllowed then bail ⟨403, s!"{c.app.name} 沒有寄信的權限"⟩
+    let j ← c.json
+    let to := j.getStrs "to"
+    scoped (fun raw => do
+      scoped (fun t => do
+        io (t.put (j.getStr "raw"))
+        needOk "raw 要是 base64" (C.b64Dec (u raw.h) (u t.h) (u 0) (u nowhere)))
+      Email.send c.hub.mailer b (j.getStr "from") to raw)
+    io (c.app.push "email" s!"寄信給 {", ".intercalate to}" false)
+    reply (.obj [("ok", .bool true)])
+
+def imagesCall (c : Call) (op : String) : Co Resp := do
+  if (c.app.cfg.at_ "images").isNull then bail ⟨403, s!"{c.app.name} 沒有 Images 綁定"⟩
+  match op with
+  | "info" => do
+    let b ← c.bytes
+    let r ← (c.hub.imageInfo b).attempt
+    io b.free
+    let j ← ofRes r
+    reply j
+  | "transform" => do
+    let j ← c.json
+    let (b, ct) ← c.hub.imageChange j
+    return ⟨200, [("content-type", ct)], .buf b, none, false⟩
+  | _ => return notFound
+
+def vectorCall (c : Call) (binding op : String) : Co Resp := do
+  match (Wrangler.list c.app.cfg "vectorize").find? (fun v => v.getStr "binding" == binding) with
+  | none => raise (missing s!"Vectorize 綁定 {binding}")
+  | some v => do
+    let j ← c.json
+    let r ← Vectors.op c.app.vectors (v.getStr "index_name") ((v.getStr? "metric").getD "cosine") op j
+    reply r
+
+def aiCall (c : Call) : Co Resp := do
+  if (c.app.cfg.at_ "ai").isNull then bail ⟨403, s!"{c.app.name} 沒有 AI 綁定"⟩
+  if !c.app.aiAllowed then bail ⟨403, s!"{c.app.name} 沒有使用 AI 的權限"⟩
+  let j ← c.json
+  let inputs := j.at_ "inputs"
+  if inputs.getBool "stream" false then Ai.runStream c.hub.ai c.app.name (j.getStr "model") inputs
+  else do
+    let r ← Ai.run c.hub.ai c.app.name (j.getStr "model") inputs
+    reply r
+
+/-! ## Cache API, assets, other apps -/
+
+def cacheCall (c : Call) (name : String) : Co Resp := do
+  let key := name ++ "\n" ++ c.argD "url" ""
+  let st := c.app.shared.cache.api
+  match c.req.method with
+  | "GET" => do
+    match ← io (st.get key) with
+    | none => return Resp.empty 404
+    | some (e, age) => do
+      let m ← io (encoded (.obj [("status", J.nat e.status), ("headers", .arr (e.headers.map (fun h => .arr [.str h.1, .str h.2])))]))
+      return ⟨200, [("content-type", "application/octet-stream"), ("x-cache-meta", m), ("x-cache-age", toString age)], .shared e.body, none, false⟩
+  | "PUT" => do
+    let m ← io (headerJson c.req.headers "x-cache-meta")
+    if m.isNull then bailMsg "缺少 x-cache-meta"
+    let status := m.getNat "status" 200
+    let hs := (m.at_ "headers").items.map (fun p => (((p.items.getD 0 .null).str?.getD "").toLower, (p.items.getD 1 .null).str?.getD ""))
+    let b ← c.bytes
+    match ttlOf status hs with
+    | some ttl => do
+      let ok ← io (st.put key status (keptHeaders hs) b ttl)
+      reply (.obj [("stored", .bool ok)])
+    | none => do
+      io b.free
+      reply (.obj [("stored", .bool false)])
+  | "DELETE" => do
+    let gone ← io (st.take key)
+    reply (.obj [("deleted", .bool gone)])
+  | _ => return Resp.empty 405
+
+def assetsCall (c : Call) : Co Resp := do
+  match c.app.assets with
+  | none => raise (missing "ASSETS 綁定")
+  | some a => do
+    let r ← io (a.serve c.req.method (c.argD "path" "/") c.req.headers)
+    return r.getD notFound
+
+/-- The app behind a service binding, and the binding. -/
+def serviceOf (c : Call) (binding : String) : Co (J × App) := do
+  match (Wrangler.services c.app.cfg).find? (fun s => s.getStr "binding" == binding) with
+  | none => raise (missing s!"service 綁定 {binding}")
+  | some s => do
+    match ← io (c.hub.apps.find (s.getStr "service")) with
+    | none => raise (missing s!"應用 {s.getStr "service"}")
+    | some t => do
+      let a ← io t.get
+      return (s, a)
+
+def propsOf (s : J) : IO (Option String) := do
+  if (s.at_ "props").isNull then return none
+  let t ← (s.at_ "props").text
+  return some t
+
+/-- `env.OTHER.fetch()`: the other app answers, files and Worker. -/
+def serviceCall (c : Call) (binding : String) : Co Resp := do
+  let (s, target) ← serviceOf c binding
+  let url := Headers.getD c.req.headers "x-leecloud-svc-url" "http://localhost/"
+  let rest := match url.indexOf? "://" with
+    | some i => url.drop (i + 3)
+    | none => "localhost/"
+  let host := rest.takeWhile (fun ch => ch != '/' && ch != '?')
+  let t := rest.drop host.length
+  let (path, query) := splitTarget (if t.startsWith "/" then t else "/" ++ t)
+  let props ← io (propsOf s)
+  let hs := (c.req.headers.filter (fun h => !(h.1.startsWith "x-leecloud-") && h.1 != "host")) ++ [("host", host)]
+  handleReq target { c.req with path := path, query := query, headers := hs, peer := "127.0.0.1", tls := false, props := props }
+
+/-- `env.OTHER.method(…)`: arguments and result are the runtime's business. -/
+def rpcCall (c : Call) (binding : String) : Co Resp := do
+  let (s, target) ← serviceOf c binding
+  match target.pool with
+  | none => raiseMsg s!"{target.name} 沒有 Worker"
+  | some p => do
+    let props ← io (propsOf s)
+    let hs := [("x-leecloud-kind", "rpc"), ("x-leecloud-token", target.shared.token)]
+      ++ (match s.getStr? "entrypoint" with
+        | some e => [("x-leecloud-entrypoint", e)]
+        | none => [])
+      ++ (match props with
+        | some p => [("x-leecloud-props", asciiJson p)]
+        | none => [])
+    let (r, fin) ← p.request none "POST" "/__leecloud/rpc" hs (some c.req.body)
+    return ⟨r.status, [("content-type", Headers.getD r.headers "content-type" "application/json")], .stream r.body fin, none, false⟩
+
+def workflowCall (c : Call) (name : String) : Co Resp := do
+  if !((Wrangler.list c.app.cfg "workflows").any (fun w => w.getStr "name" == name)) then bail (missing s!"Workflow {name}")
+  let j ← c.json
+  let r ← Workflows.op c.app.shared.workflows c.app.shared.wake name j
+  reply r
+
+def analyticsCall (c : Call) (dataset : String) : Co Resp := do
+  if !((Wrangler.list c.app.cfg "analytics_engine_datasets").any (fun a => Wrangler.dataset a == dataset)) then
+    bail (missing s!"Analytics Engine dataset {dataset}")
+  let j ← c.json
+  let n ← c.hub.analytics.write dataset (j.at_ "points").items
+  reply (.obj [("written", J.nat n)])
+
+/-! ## Routing -/
+
+def dispatch (c : Call) (parts : List String) : Co Resp := do
+  match parts with
+  | ["d1", b, op] => d1Call c b op
+  | ["kv", ns] => kvCall c ns
+  | ["kv", ns, "list"] => do
+    let j ← Kv.list c.app.kv ns (c.argD "prefix" "") ((c.argNat "limit").getD 1000) (c.argD "cursor" "")
+    reply j
+  | "r2" :: b :: rest => r2Call c b rest
+  | ["queue", q, "send"] => queueCall c q
+  | ["ratelimit", b] => limitCall c b
+  | ["do-storage", ns, id] => do
+    let j ← c.json
+    let r ← Durable.op c.app.durable ns id j
+    reply r
+  | ["do", ns, id, op] => doCall c ns id op
+  | ["vectorize", b, op] => vectorCall c b op
+  | ["images", op] => imagesCall c op
+  | ["email", b] => emailCall c b
+  | ["ai", "run"] => aiCall c
+  | ["assets"] => assetsCall c
+  | ["cache", n] => cacheCall c n
+  | ["service", b] => serviceCall c b
+  | ["service", b, "rpc"] => rpcCall c b
+  | ["workflow", n] => workflowCall c n
+  | ["analytics", d] => analyticsCall c d
+  | _ => return notFound
+
+def decodeAll : List String → IO (List String)
+  | [] => pure []
+  | s :: ss => do
+    let d ← C.pctDec s (u 0)
+    let ds ← decodeAll ss
+    return d :: ds
+
+/-- Answers a call: `/b/<app>/<kind>/…`, with that app's token. -/
+def bindingsApi (hub : Hub) (req : Req) : Co Resp := do
+  let parts ← io (decodeAll ((req.path.splitOn "/").drop 1))
+  match parts with
+  | "b" :: name :: rest => do
+    let slot ← io (hub.apps.find name)
+    match slot with
+    | none => raise ⟨403, "token 不對"⟩
+    | some s => do
+      if Headers.getD req.headers "x-leecloud-token" "" != s.shared.token then bail ⟨403, "token 不對"⟩
+      io (s.shared.metrics.binding (rest.headD ""))
+      let a ← io s.get
+      let q ← io (queryParams (req.query.getD ""))
+      dispatch ⟨hub, a, req, q⟩ rest
+  | _ => return notFound

@@ -1,0 +1,368 @@
+/-!
+JSON values, with a parser that reads straight from a byte buffer. Numbers
+keep their text, so nothing is lost between a Worker and the database.
+`parseLax` also takes what `wrangler.jsonc` may hold: comments, trailing
+commas, single quotes and bare keys (JSON5).
+-/
+
+import Rt
+
+inductive J where
+  | null
+  | bool (b : Bool)
+  | num (text : String)
+  | str (s : String)
+  | arr (xs : List J)
+  | obj (kvs : List (String × J))
+
+instance : Inhabited J := ⟨.null⟩
+
+namespace J
+
+def nat (n : Nat) : J := .num (toString n)
+def strs (xs : List String) : J := .arr (xs.map .str)
+def opt : Option String → J
+  | some s => .str s
+  | none => .null
+
+def lookupIn (k : String) : List (String × J) → J
+  | [] => .null
+  | (k', v) :: rest => if k' == k then v else lookupIn k rest
+
+/-- The field `k`; `null` when there is none. -/
+def at_ (j : J) (k : String) : J :=
+  match j with
+  | .obj kvs => lookupIn k kvs
+  | _ => .null
+
+def has (j : J) (k : String) : Bool :=
+  match j with
+  | .obj kvs => kvs.any (fun p => p.1 == k)
+  | _ => false
+
+def str? : J → Option String
+  | .str s => some s
+  | _ => none
+def bool? : J → Option Bool
+  | .bool b => some b
+  | _ => none
+def items : J → List J
+  | .arr xs => xs
+  | _ => []
+def fields : J → List (String × J)
+  | .obj kvs => kvs
+  | _ => []
+def isNull : J → Bool
+  | .null => true
+  | _ => false
+def isObj : J → Bool
+  | .obj _ => true
+  | _ => false
+
+/-- A number's whole part, 0 when negative. -/
+def nat? : J → Option Nat
+  | .num t =>
+    if t.startsWith "-" then some 0
+    else match t.toNat? with
+      | some n => some n
+      | none =>
+        let whole := t.takeWhile Char.isDigit
+        -- 1e3: a whole mantissa with an exponent
+        match (t.drop whole.length).toLower.splitOn "e" with
+        | ["", e] => match whole.toNat?, (if e.startsWith "+" then e.drop 1 else e).toNat? with
+          | some w, some k => some (w * 10 ^ k)
+          | _, _ => whole.toNat?
+        | _ => whole.toNat?
+  | _ => none
+
+def getStr (j : J) (k : String) : String := ((j.at_ k).str?).getD ""
+def getStr? (j : J) (k : String) : Option String := (j.at_ k).str?
+def getNat? (j : J) (k : String) : Option Nat := (j.at_ k).nat?
+def getNat (j : J) (k : String) (d : Nat) : Nat := ((j.at_ k).nat?).getD d
+def getBool (j : J) (k : String) (d : Bool) : Bool := ((j.at_ k).bool?).getD d
+def getStrs (j : J) (k : String) : List String := (j.at_ k).items.filterMap str?
+
+/-- Sets a field (last, or in its place). -/
+def set (j : J) (k : String) (v : J) : J :=
+  match j with
+  | .obj kvs =>
+    if kvs.any (fun p => p.1 == k) then .obj (kvs.map (fun p => if p.1 == k then (k, v) else p))
+    else .obj (kvs ++ [(k, v)])
+  | _ => .obj [(k, v)]
+def del (j : J) (k : String) : J :=
+  match j with
+  | .obj kvs => .obj (kvs.filter (fun p => p.1 != k))
+  | j => j
+
+/-! ## Writing -/
+
+mutual
+  partial def put (b : Buf) : J → IO Unit
+    | .null => b.put "null"
+    | .bool true => b.put "true"
+    | .bool false => b.put "false"
+    | .num t => b.put t
+    | .str s => C.bufPutJson (u b.h) s
+    | .arr xs => do
+      b.put "["
+      putItems b xs true
+      b.put "]"
+    | .obj kvs => do
+      b.put "{"
+      putFields b kvs true
+      b.put "}"
+  partial def putItems (b : Buf) : List J → Bool → IO Unit
+    | [], _ => pure ()
+    | x :: xs, first => do
+      if !first then b.put ","
+      put b x
+      putItems b xs false
+  partial def putFields (b : Buf) : List (String × J) → Bool → IO Unit
+    | [], _ => pure ()
+    | (k, v) :: rest, first => do
+      if !first then b.put ","
+      C.bufPutJson (u b.h) k
+      b.put ":"
+      put b v
+      putFields b rest false
+end
+
+def text (j : J) : IO String := withBuf (fun b => do
+  j.put b
+  b.text)
+
+mutual
+  /-- With two-space indentation, as `JSON.stringify(x, null, 2)`. -/
+  partial def putPretty (b : Buf) (ind : String) : J → IO Unit
+    | .arr [] => b.put "[]"
+    | .obj [] => b.put "{}"
+    | .arr xs => do
+      b.put "[\n"
+      prettyItems b (ind ++ "  ") xs true
+      b.put ("\n" ++ ind ++ "]")
+    | .obj kvs => do
+      b.put "{\n"
+      prettyFields b (ind ++ "  ") kvs true
+      b.put ("\n" ++ ind ++ "}")
+    | j => put b j
+  partial def prettyItems (b : Buf) (ind : String) : List J → Bool → IO Unit
+    | [], _ => pure ()
+    | x :: xs, first => do
+      b.put (if first then ind else ",\n" ++ ind)
+      putPretty b ind x
+      prettyItems b ind xs false
+  partial def prettyFields (b : Buf) (ind : String) : List (String × J) → Bool → IO Unit
+    | [], _ => pure ()
+    | (k, v) :: rest, first => do
+      b.put (if first then ind else ",\n" ++ ind)
+      C.bufPutJson (u b.h) k
+      b.put ": "
+      putPretty b ind v
+      prettyFields b ind rest false
+end
+
+def pretty (j : J) : IO String := withBuf (fun b => do
+  j.putPretty b ""
+  b.text)
+
+/-! ## Reading -/
+
+/-- What a parser step gives: the value and the position after it, or where
+and why it failed. -/
+inductive PR (α : Type) where
+  | ok (v : α) (i : Nat)
+  | bad (i : Nat) (why : String)
+
+instance {α : Type} : Inhabited (PR α) := ⟨.bad 0 "?"⟩
+
+/-- Skips blanks, and comments when `lax`. -/
+partial def skip (b : Buf) (lax : Bool) (i : Nat) : IO Nat := do
+  let v ← C.bufSkip (u b.h) (u i) " \t\r\n"
+  let i := v.val
+  if !lax then return i
+  let c ← b.get i
+  if c != 47 then return i
+  let d ← b.get (i + 1)
+  if d == 47 then
+    match ← b.find? i "\n" with
+    | some e => skip b lax (e + 1)
+    | none => b.len
+  else if d == 42 then
+    match ← b.find? (i + 2) "*/" with
+    | some e => skip b lax (e + 2)
+    | none => b.len
+  else return i
+
+def hexDigit (c : Nat) : Option Nat :=
+  if 48 ≤ c && c ≤ 57 then some (c - 48)
+  else if 97 ≤ c && c ≤ 102 then some (c - 87)
+  else if 65 ≤ c && c ≤ 70 then some (c - 55)
+  else none
+
+def hex4 (b : Buf) (i : Nat) : IO (Option Nat) := do
+  let c0 ← b.get i
+  let c1 ← b.get (i + 1)
+  let c2 ← b.get (i + 2)
+  let c3 ← b.get (i + 3)
+  return match hexDigit c0, hexDigit c1, hexDigit c2, hexDigit c3 with
+    | some a, some b, some c, some d => some (a * 4096 + b * 256 + c * 16 + d)
+    | _, _, _, _ => none
+
+/-- The rest of a string with escapes, up to the quote `q`. -/
+partial def strRest (b : Buf) (q : Nat) (i : Nat) (acc : String) : IO (PR String) := do
+  let stop := if q == 34 then "\\\"" else "\\'"
+  let v ← C.bufFindAny (u b.h) (u i) stop
+  let e := v.val
+  if e == nowhere then return .bad i "字串沒有結束"
+  let part ← b.str i (e - i)
+  let acc := acc ++ part
+  let c ← b.get e
+  if c == q then return .ok acc (e + 1)
+  let d ← b.get (e + 1)
+  if d == 117 then
+    match ← hex4 b (e + 2) with
+    | none => return .bad e "\\u 後面要有 4 個十六進位數字"
+    | some h =>
+      if 0xD800 ≤ h && h < 0xDC00 then
+        let lo ← hex4 b (e + 8)
+        let l := lo.getD 0
+        if 0xDC00 ≤ l && l < 0xE000 then
+          strRest b q (e + 12) (acc.push (Char.ofNat (0x10000 + (h - 0xD800) * 1024 + (l - 0xDC00))))
+        else strRest b q (e + 6) (acc.push (Char.ofNat 0xFFFD))
+      else if 0xDC00 ≤ h && h < 0xE000 then strRest b q (e + 6) (acc.push (Char.ofNat 0xFFFD))
+      else strRest b q (e + 6) (acc.push (Char.ofNat h))
+  else
+    let r : Option Char :=
+      if d == 110 then some '\n'
+      else if d == 116 then some '\t'
+      else if d == 114 then some '\r' else if d == 98 then some (Char.ofNat 8)
+      else if d == 102 then some (Char.ofNat 12)
+      else if d == 34 then some '"' else if d == 92 then some '\\' else if d == 47 then some '/'
+      else if d == 39 then some '\'' else none
+    match r with
+    | some r => strRest b q (e + 2) (acc.push r)
+    | none => return .bad e "看不懂的跳脫字元"
+
+/-- The string whose opening quote is at `i`. -/
+def parseStr (b : Buf) (q i : Nat) : IO (PR String) := do
+  if q != 34 then strRest b q (i + 1) ""
+  else do
+    let v ← C.jsonStrEnd (u b.h) (u i)
+    let e := v.val
+    if e == nowhere then return .bad i "字串沒有結束"
+    if e < 281474976710655 then
+      let s ← b.str (i + 1) (e - i - 1)
+      return .ok s (e + 1)
+    strRest b q (i + 1) ""
+
+def wordAt (b : Buf) (i : Nat) (w : String) : IO Bool := do
+  let s ← b.raw i w.length
+  return s == w
+
+mutual
+  partial def value (b : Buf) (lax : Bool) (i0 : Nat) : IO (PR J) := do
+    let i ← skip b lax i0
+    let c ← b.get i
+    if c == 34 || (lax && c == 39) then
+      match ← parseStr b c i with
+      | .ok s i => return .ok (.str s) i
+      | .bad i w => return .bad i w
+    else if c == 123 then object b lax (i + 1) []
+    else if c == 91 then array b lax (i + 1) []
+    else if c == 45 || (48 ≤ c && c ≤ 57) || (lax && (c == 43 || c == 46)) then
+      let v ← C.bufSkip (u b.h) (u i) "+-0123456789.eE"
+      let t ← b.raw i (v.val - i)
+      return .ok (.num (if t.startsWith "+" then t.drop 1 else if t.startsWith "." then "0" ++ t else t)) v.val
+    else if c == 116 then
+      if (← wordAt b i "true") then return .ok (.bool true) (i + 4) else return .bad i "看不懂的值"
+    else if c == 102 then
+      if (← wordAt b i "false") then return .ok (.bool false) (i + 5) else return .bad i "看不懂的值"
+    else if c == 110 then
+      if (← wordAt b i "null") then return .ok .null (i + 4) else return .bad i "看不懂的值"
+    else if c == 256 then return .bad i "內容提早結束"
+    else return .bad i "看不懂的值"
+
+  partial def array (b : Buf) (lax : Bool) (i0 : Nat) (acc : List J) : IO (PR J) := do
+    let i ← skip b lax i0
+    let c ← b.get i
+    if c == 93 && (acc.isEmpty || lax) then return .ok (.arr acc.reverse) (i + 1)
+    match ← value b lax i with
+    | .bad i w => return .bad i w
+    | .ok v i => do
+      let i ← skip b lax i
+      let c ← b.get i
+      if c == 44 then array b lax (i + 1) (v :: acc)
+      else if c == 93 then return .ok (.arr (v :: acc).reverse) (i + 1)
+      else return .bad i "陣列裡少了逗號或 ]"
+
+  partial def object (b : Buf) (lax : Bool) (i0 : Nat) (acc : List (String × J)) : IO (PR J) := do
+    let i ← skip b lax i0
+    let c ← b.get i
+    if c == 125 && (acc.isEmpty || lax) then return .ok (.obj acc.reverse) (i + 1)
+    let key : PR String ← (do
+      if c == 34 || (lax && c == 39) then parseStr b c i
+      else if lax then
+        let v ← C.bufSkip (u b.h) (u i) "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_$"
+        if v.val == i then return PR.bad i "這裡要有欄位名稱"
+        let s ← b.raw i (v.val - i)
+        return PR.ok s v.val
+      else return PR.bad i "這裡要有欄位名稱")
+    match key with
+    | .bad i w => return .bad i w
+    | .ok k i => do
+      let i ← skip b lax i
+      let c ← b.get i
+      if c != 58 then return .bad i "欄位名稱後面少了冒號"
+      match ← value b lax (i + 1) with
+      | .bad i w => return .bad i w
+      | .ok v i => do
+        let i ← skip b lax i
+        let c ← b.get i
+        if c == 44 then object b lax (i + 1) ((k, v) :: acc)
+        else if c == 125 then return .ok (.obj ((k, v) :: acc).reverse) (i + 1)
+        else return .bad i "物件裡少了逗號或 }"
+end
+
+/-- `第 3 行第 5 字：why`. -/
+def whereIs (b : Buf) (i : Nat) (why : String) : IO String := do
+  let s ← b.str 0 i
+  let ls := s.splitOn "\n"
+  return s!"第 {ls.length} 行第 {(ls.getLastD "").length + 1} 字：{why}"
+
+def parseBuf (b : Buf) (lax : Bool) : IO (Res J) := do
+  match ← value b lax 0 with
+  | .bad i w => do
+    let m ← whereIs b i w
+    return .error (fail m)
+  | .ok v i => do
+    let i ← skip b lax i
+    let n ← b.len
+    if i < n then
+      let m ← whereIs b i "後面多了東西"
+      return .error (fail m)
+    return .ok v
+
+def parse (s : String) : IO (Res J) := withBuf (fun b => do
+  b.put s
+  parseBuf b false)
+
+/-- The value, or `null` when the text is not JSON. -/
+def parseD (s : String) : IO J := do
+  match ← parse s with
+  | .ok j => return j
+  | .error _ => return .null
+
+/-- The value of a text that may be missing or bad. -/
+def parseOpt : Option String → IO (Option J)
+  | none => pure none
+  | some s => do
+    match ← parse s with
+    | .ok j => return some j
+    | .error _ => return none
+
+def parseBufD (b : Buf) : IO J := do
+  match ← parseBuf b false with
+  | .ok j => return j
+  | .error _ => return .null
+
+end J

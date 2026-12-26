@@ -1,0 +1,287 @@
+/-!
+What an app is doing: counters (written out for Prometheus) and its log (the
+last lines in memory, live readers, a file per day).
+-/
+
+import Fs
+import Json
+import Time
+
+/-- `n / 10` with one decimal. -/
+def tenths (n : Nat) : String := s!"{n / 10}.{n % 10}"
+
+/-- Microseconds as milliseconds, for JSON. -/
+def usToMs (us : Nat) : String := s!"{us / 1000}.{Time.pad 3 (us % 1000)}"
+
+/-! ## Counters -/
+
+/-- The upper bounds of the latency histogram, in microseconds. -/
+def latencyBounds : List (Nat × String) := [(1000, "0.001"), (5000, "0.005"), (10000, "0.01"), (25000, "0.025"),
+  (50000, "0.05"), (100000, "0.1"), (250000, "0.25"), (500000, "0.5"), (1000000, "1"), (5000000, "5")]
+
+structure Metrics where
+  /-- (kind, status class) → requests, kind `asset` or `worker`. -/
+  requests : IO.Ref (List ((String × Nat) × Nat))
+  /-- Requests whose bound is the first that holds, one more slot past the last. -/
+  slots : IO.Ref (Array Nat)
+  count : IO.Ref Nat
+  sumUs : IO.Ref Nat
+  inflight : IO.Ref Nat
+  websockets : IO.Ref Nat
+  bindings : IO.Ref (List (String × Nat))
+
+def bump {κ : Type} [BEq κ] (k : κ) : List (κ × Nat) → List (κ × Nat)
+  | [] => [(k, 1)]
+  | (k', n) :: rest => if k' == k then (k', n + 1) :: rest else (k', n) :: bump k rest
+
+def slotOf (us : Nat) : Nat → List (Nat × String) → Nat
+  | i, [] => i
+  | i, (b, _) :: rest => if us ≤ b then i else slotOf us (i + 1) rest
+
+namespace Metrics
+
+def new : IO Metrics := do
+  let a ← IO.mkRef []
+  let b ← IO.mkRef (Array.mkArray 11 0)
+  let c ← IO.mkRef 0
+  let d ← IO.mkRef 0
+  let e ← IO.mkRef 0
+  let f ← IO.mkRef 0
+  let g ← IO.mkRef []
+  return ⟨a, b, c, d, e, f, g⟩
+
+def request (m : Metrics) (kind : String) (status us : Nat) : IO Unit := do
+  m.requests.update (bump (kind, status / 100))
+  let i := slotOf us 0 latencyBounds
+  m.slots.update (fun a => a.set! i (a.getD i 0 + 1))
+  m.count.add 1
+  m.sumUs.add us
+
+def binding (m : Metrics) (kind : String) : IO Unit := m.bindings.update (bump kind)
+
+/-- The numbers for the admin pages. -/
+def snapshot (m : Metrics) : IO J := do
+  let rs ← m.requests.get
+  let req := rs.foldl (fun (o : J) (p : (String × Nat) × Nat) =>
+    let r := if (o.at_ p.1.1).isObj then o.at_ p.1.1 else .obj []
+    o.set p.1.1 (r.set s!"{p.1.2}xx" (J.nat p.2))) (.obj [])
+  let count ← m.count.get
+  let sum ← m.sumUs.get
+  let inflight ← m.inflight.get
+  let ws ← m.websockets.get
+  let bs ← m.bindings.get
+  return .obj [("requests", req), ("count", J.nat count),
+    ("avg_ms", .num (tenths (if count == 0 then 0 else (sum * 10 / count + 500) / 1000))),
+    ("inflight", J.nat inflight), ("websockets", J.nat ws),
+    ("bindings", .obj (bs.map (fun p => (p.1, J.nat p.2))))]
+
+/-- Appends the app's numbers in the Prometheus text format. -/
+def render (m : Metrics) (app : String) (restarts : Nat) (out : Buf) : IO Unit := do
+  let a := app.replace "\"" ""
+  let line := fun (name labels v : String) => out.put s!"leecloud_{name}\{app=\"{a}\"{labels}} {v}\n"
+  let rs ← m.requests.get
+  for ((kind, c), n) in rs do
+    line "requests_total" s!",route=\"{kind}\",status=\"{c}xx\"" (toString n)
+  let slots ← m.slots.get
+  let mut seen := 0
+  let mut i := 0
+  for (_, le) in latencyBounds do
+    seen := seen + slots.getD i 0
+    i := i + 1
+    line "request_duration_seconds_bucket" s!",le=\"{le}\"" (toString seen)
+  let count ← m.count.get
+  let sum ← m.sumUs.get
+  line "request_duration_seconds_bucket" ",le=\"+Inf\"" (toString count)
+  line "request_duration_seconds_sum" "" s!"{sum / 1000000}.{Time.pad 6 (sum % 1000000)}"
+  line "request_duration_seconds_count" "" (toString count)
+  let v ← m.inflight.get
+  line "requests_inflight" "" (toString v)
+  let v ← m.websockets.get
+  line "websockets_open" "" (toString v)
+  line "worker_restarts_total" "" (toString restarts)
+  let bs ← m.bindings.get
+  for (k, n) in bs do
+    line "binding_calls_total" s!",binding=\"{k}\"" (toString n)
+
+def help : String := "# HELP leecloud_requests_total 請求數（route：asset 或 worker）
+# TYPE leecloud_requests_total counter
+# HELP leecloud_request_duration_seconds 請求處理時間（到回應標頭送出）
+# TYPE leecloud_request_duration_seconds histogram
+# HELP leecloud_requests_inflight 處理中的請求
+# TYPE leecloud_requests_inflight gauge
+# HELP leecloud_websockets_open 開著的 WebSocket 連線
+# TYPE leecloud_websockets_open gauge
+# HELP leecloud_worker_restarts_total Worker 程序重開的次數
+# TYPE leecloud_worker_restarts_total counter
+# HELP leecloud_binding_calls_total Worker 呼叫綁定的次數
+# TYPE leecloud_binding_calls_total counter
+# HELP leecloud_cache_hits_total 閘道快取命中次數
+# TYPE leecloud_cache_hits_total counter
+# HELP leecloud_cache_misses_total 閘道快取沒命中的次數
+# TYPE leecloud_cache_misses_total counter
+# HELP leecloud_cache_bytes 快取使用的記憶體
+# TYPE leecloud_cache_bytes gauge
+"
+
+end Metrics
+
+/-! ## Logs -/
+
+structure LogLine where
+  ms : Nat
+  /-- console (the Worker's output), error, request, system, email. -/
+  kind : String
+  msg : String
+
+instance : Inhabited LogLine := ⟨⟨0, "", ""⟩⟩
+
+/-- The files of one app: `<dir>/YYYY-MM-DD.log`, together at most `max` bytes. -/
+structure LogFile where
+  dir : String
+  max : Nat
+  day : IO.Ref String
+  /-- The open file plus 1. -/
+  fd : IO.Ref Nat
+  size : IO.Ref Nat
+  /-- Lines not written yet. -/
+  buf : Buf
+
+structure Logs where
+  app : String
+  ring : IO.Ref (Array LogLine)
+  /-- Lines so far. -/
+  total : IO.Ref Nat
+  live : IO.Ref (List (Nat × (LogLine → IO Unit)))
+  nextId : IO.Ref Nat
+  file : Option LogFile
+
+def LogFile.flush (f : LogFile) : IO Unit := do
+  let fd ← f.fd.get
+  let n ← f.buf.len
+  if fd > 0 && n > 0 then
+    let _ ← C.write (u (fd - 1)) (u f.buf.h)
+    pure ()
+
+/-- Deletes the oldest `*.log` files (never `keep`) until they total `max`. -/
+def pruneLogs (dir keep : String) (max : Nat) : IO Unit := do
+  let ns ← Fs.names dir
+  let mut files : List (Nat × Nat × String) := []
+  for n in ns do
+    if n.endsWith ".log" then
+      let _ ← C.stat (dir ++ "/" ++ n)
+      let size ← C.statSize
+      let t ← C.statMtime
+      files := (t.val, size.val, n) :: files
+  let sorted := files.mergeSort (fun a b => decide (a.1 < b.1) || (a.1 == b.1 && decide (a.2.2 ≤ b.2.2)))
+  let mut total := files.foldl (fun s f => s + f.2.1) 0
+  for (_, size, n) in sorted do
+    if total > max && n != keep then
+      Fs.remove (dir ++ "/" ++ n)
+      total := total - size
+
+def LogFile.openDay (f : LogFile) : IO Unit := do
+  f.flush
+  let old ← f.fd.get
+  if old > 0 then C.fdClose (u (old - 1))
+  let day ← f.day.get
+  let p := f.dir ++ "/" ++ day ++ ".log"
+  let r ← C.openFd p (u 2) (u 420)
+  f.fd.set r.val
+  let _ ← C.stat p
+  let size ← C.statSize
+  f.size.set size.val
+
+/-- Today's file took its quarter of the space: it becomes `<day>.1.log`. -/
+def LogFile.rotate (f : LogFile) : IO Unit := do
+  f.flush
+  let day ← f.day.get
+  let _ ← C.rename (f.dir ++ "/" ++ day ++ ".log") (f.dir ++ "/" ++ day ++ ".1.log")
+  f.openDay
+  pruneLogs f.dir (day ++ ".log") (f.max - f.max / 4)
+
+def putLogLine (b : Buf) (app : String) (l : LogLine) : IO Unit := do
+  b.put "{\"ts\":\""
+  b.put (Time.iso l.ms)
+  b.put "\",\"app\":"
+  C.bufPutJson (u b.h) app
+  b.put ",\"kind\":\""
+  b.put l.kind
+  b.put "\",\"message\":"
+  C.bufPutJson (u b.h) l.msg
+  b.put "}"
+
+def LogFile.add (f : LogFile) (app : String) (l : LogLine) : IO Unit := do
+  let day := Time.date l.ms
+  let cur ← f.day.get
+  if cur != day then
+    f.day.set day
+    f.openDay
+    pruneLogs f.dir (day ++ ".log") (f.max - f.max / 4)
+  let before ← f.buf.len
+  putLogLine f.buf app l
+  f.buf.put "\n"
+  let after ← f.buf.len
+  f.size.add (after - before)
+  let size ← f.size.get
+  if size > f.max / 4 then f.rotate
+  if l.kind != "request" || after > 8192 then f.flush
+
+namespace Logs
+
+def ringSize : Nat := 1000
+
+def new (app : String) (dir : Option String) (max : Nat) : Co Logs := do
+  let file ← (match dir with
+    | none => pure none
+    | some d => do
+      Fs.mkdirs d
+      let day ← io (IO.mkRef "")
+      let fd ← io (IO.mkRef 0)
+      let size ← io (IO.mkRef 0)
+      let buf ← io Buf.new
+      return some (⟨d, Nat.max max 4096, day, fd, size, buf⟩ : LogFile) : Co (Option LogFile))
+  let ring ← io (IO.mkRef (Array.mkArray ringSize (default : LogLine)))
+  let total ← io (IO.mkRef 0)
+  let live ← io (IO.mkRef [])
+  let next ← io (IO.mkRef 0)
+  return ⟨app, ring, total, live, next, file⟩
+
+/-- Adds a line; `echo` shows it on the terminal too. -/
+def push (g : Logs) (kind msg : String) (echo : Bool) : IO Unit := do
+  let ms ← nowMs
+  let l : LogLine := ⟨ms, kind, msg⟩
+  if echo then
+    if kind == "error" then C.eprint s!"[{g.app}] {msg}\n" else C.print s!"[{g.app}] {msg}\n"
+  let n ← g.total.get
+  g.total.set (n + 1)
+  g.ring.update (fun a => a.set! (n % ringSize) l)
+  match g.file with
+  | some f => f.add g.app l
+  | none => pure ()
+  let ls ← g.live.get
+  for (_, f) in ls do f l
+
+/-- The last `n` lines, oldest first. -/
+def recent (g : Logs) (n : Nat) : IO (List LogLine) := do
+  let total ← g.total.get
+  let a ← g.ring.get
+  let k := Nat.min n (Nat.min total ringSize)
+  return (List.range k).map (fun i => a.getD ((total - k + i) % ringSize) default)
+
+def lineJson (g : Logs) (l : LogLine) : J :=
+  .obj [("ts", .str (Time.iso l.ms)), ("app", .str g.app), ("kind", .str l.kind), ("message", .str l.msg)]
+
+/-- `f` gets each new line until `unsubscribe`. -/
+def subscribe (g : Logs) (f : LogLine → IO Unit) : IO Nat := do
+  let id ← g.nextId.get
+  g.nextId.set (id + 1)
+  g.live.update (fun l => (id, f) :: l)
+  return id
+def unsubscribe (g : Logs) (id : Nat) : IO Unit := g.live.update (fun l => l.filter (fun p => p.1 != id))
+
+def flush (g : Logs) : IO Unit := do
+  match g.file with
+  | some f => f.flush
+  | none => pure ()
+
+end Logs

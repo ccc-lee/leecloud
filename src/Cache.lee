@@ -1,0 +1,178 @@
+/-!
+Responses kept in memory: at the gateway, as `Cache-Control` says (`cache_mb`
+turns it on), and for the Worker's `caches`. When it is full the oldest go.
+-/
+
+import Std.HashMap
+import Http
+
+structure Entry where
+  status : Nat
+  headers : Headers
+  body : Buf
+  size : Nat
+  storedMs : Nat
+  ttlMs : Nat
+  /-- Tells a replaced entry from the one in the queue. -/
+  stamp : Nat
+
+instance : Inhabited Entry := ⟨⟨0, [], ⟨0⟩, 0, 0, 0, 0⟩⟩
+
+structure Store where
+  max : Nat
+  map : IO.Ref (HashMap String Entry)
+  /-- Oldest first; `back` holds the newest, reversed. -/
+  front : IO.Ref (List (String × Nat))
+  back : IO.Ref (List (String × Nat))
+  bytes : IO.Ref Nat
+  stamp : IO.Ref Nat
+
+namespace Store
+
+def new (max : Nat) : IO Store := do
+  let m ← IO.mkRef HashMap.empty
+  let f ← IO.mkRef []
+  let b ← IO.mkRef []
+  let n ← IO.mkRef 0
+  let s ← IO.mkRef 0
+  return ⟨max, m, f, b, n, s⟩
+
+/-- The largest entry: an eighth of the space, at most 8 MB. -/
+def maxEntry (s : Store) : Nat := Nat.min (s.max / 8) 8388608
+
+def take (s : Store) (k : String) : IO Bool := do
+  let m ← s.map.get
+  match m.get? k with
+  | none => return false
+  | some e => do
+    s.map.set default
+    s.map.set (m.erase k)
+    s.bytes.modify (fun n => n - e.size)
+    e.body.free
+    return true
+
+/-- The entry and its age in seconds. -/
+def get (s : Store) (k : String) : IO (Option (Entry × Nat)) := do
+  let m ← s.map.get
+  match m.get? k with
+  | none => return none
+  | some e => do
+    let now ← nowMs
+    if now - e.storedMs ≥ e.ttlMs then
+      let _ ← s.take k
+      return none
+    return some (e, (now - e.storedMs) / 1000)
+
+def oldest (s : Store) : IO (Option (String × Nat)) := do
+  match ← s.front.get with
+  | x :: rest => do
+    s.front.set rest
+    return some x
+  | [] => do
+    let b ← s.back.get
+    s.back.set []
+    match b.reverse with
+    | x :: rest => do
+      s.front.set rest
+      return some x
+    | [] => return none
+
+partial def shrink (s : Store) : IO Unit := do
+  let n ← s.bytes.get
+  if n > s.max then
+    match ← s.oldest with
+    | none => pure ()
+    | some (k, st) => do
+      let m ← s.map.get
+      match m.get? k with
+      | some e => do
+        if e.stamp == st then
+          let _ ← s.take k
+          pure ()
+      | none => pure ()
+      s.shrink
+
+/-- Keeps `body`, which it takes over; false when it is too big or `ttl` is 0. -/
+def put (s : Store) (k : String) (status : Nat) (hs : Headers) (body : Buf) (ttlSecs : Nat) : IO Bool := do
+  let size ← body.len
+  if size > s.maxEntry || ttlSecs == 0 then
+    body.free
+    return false
+  let _ ← s.take k
+  let now ← nowMs
+  let st ← s.stamp.get
+  s.stamp.set (st + 1)
+  s.map.update (fun m => m.insert k ⟨status, hs, body, size, now, ttlSecs * 1000, st⟩)
+  s.back.update (fun l => (k, st) :: l)
+  s.bytes.add size
+  s.shrink
+  return true
+
+/-- Drops the entries whose key starts with `pre`; how many. -/
+def purge (s : Store) (pre : String) : IO Nat := do
+  let m ← s.map.get
+  let ks := m.keys.filter (fun k => k.startsWith pre)
+  for k in ks do
+    let _ ← s.take k
+  return ks.length
+
+def stats (s : Store) : IO (Nat × Nat) := do
+  let m ← s.map.get
+  let b ← s.bytes.get
+  return (m.toList.length, b)
+
+end Store
+
+/-- The caches of one app. -/
+structure Caches where
+  edge : Option Store
+  api : Store
+  hits : IO.Ref Nat
+  misses : IO.Ref Nat
+
+def Caches.new (mb : Option Nat) : IO Caches := do
+  let e ← (match mb with
+    | some n => if n > 0 then (do
+        let s ← Store.new (n * 1048576)
+        return some s) else pure none
+    | none => pure none : IO (Option Store))
+  let a ← Store.new (Nat.max (mb.getD 16) 16 * 1048576)
+  let h ← IO.mkRef 0
+  let m ← IO.mkRef 0
+  return ⟨e, a, h, m⟩
+
+/-- After a deployment; what the Worker cached itself stays. -/
+def Caches.clearEdge (c : Caches) : IO Unit := do
+  match c.edge with
+  | some s => do
+    let _ ← s.purge ""
+    pure ()
+  | none => pure ()
+
+/-- `name=5` among cache directives. -/
+def directive (ds : List String) (name : String) : Option Nat :=
+  ds.findSome? (fun d => if d.startsWith (name ++ "=") then (d.drop (name.length + 1)).toNat? else none)
+
+/-- How many seconds a response may be kept, as Cloudflare's CDN decides:
+it needs `s-maxage` or `max-age`, no `Set-Cookie`, and no other `Vary` than
+`Accept-Encoding`. -/
+def ttlOf (status : Nat) (hs : Headers) : Option Nat :=
+  if !([200, 203, 204, 300, 301, 404, 410].contains status) || (Headers.get? hs "set-cookie").isSome then none
+  else if (Headers.getD hs "vary" "accept-encoding").splitOn "," |>.any (fun v => v.trim.toLower != "accept-encoding") then none
+  else match Headers.get? hs "cache-control" with
+    | none => none
+    | some cc =>
+      let ds := (cc.toLower.splitOn ",").map String.trim
+      if ds.any (fun d => d == "private" || d == "no-store" || d == "no-cache") then none
+      else match (match directive ds "s-maxage" with
+          | some n => some n
+          | none => directive ds "max-age") with
+        | some n => if n > 0 then some n else none
+        | none => none
+
+def keptHeaders (hs : Headers) : Headers :=
+  hs.filter (fun p => !(["connection", "transfer-encoding", "content-length", "age", "cf-cache-status", "keep-alive", "date"].contains p.1))
+
+/-- A kept response, sent again. -/
+def Entry.resp (e : Entry) (age : Nat) (mark : String) : Resp :=
+  ⟨e.status, e.headers ++ [("age", toString age), ("cf-cache-status", mark)], .shared e.body, none, false⟩

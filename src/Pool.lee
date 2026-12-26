@@ -1,0 +1,444 @@
+/-!
+The Worker processes of an app: Node programs that listen on Unix sockets.
+Each is watched by a task that starts it again when it ends, hangs or its
+code changes, and that stops it when it has been idle long enough.
+-/
+
+import Proc
+import Http
+import Observe
+
+structure WorkerSpec where
+  app : String
+  node : String
+  hostJs : String
+  cwd : String
+  /-- The JSON the runtime gets in `LEECLOUD_SPEC`. -/
+  spec : String
+  nodeArgs : List String
+  /-- A loop that blocks longer than this many milliseconds ends the process; 0 never. -/
+  maxBlockMs : Nat
+  sockDir : String
+  token : String
+  logs : Logs
+  /-- Seconds without a request before the process is stopped. -/
+  idleTimeout : Option Nat
+  /-- Puts the command in a cage (`[isolation]`), given the pool's folder. -/
+  cage : Option (String → Cmd → Co Cmd)
+  /-- Work beside the pool (the egress proxy), given its folder and end. -/
+  beside : Option (String → Stop → Co Unit)
+
+/-- One process of the pool. -/
+structure Inst where
+  i : Nat
+  sock : String
+  /-- It listens. -/
+  up : IO.Ref Bool
+  idle : IO.Ref (List Conn)
+  inflight : IO.Ref Nat
+  lastUsed : IO.Ref Nat
+  sleeping : IO.Ref Bool
+  /-- It has to look around: stop, restart, wake up, the process ended. -/
+  bell : Bell
+  restartAsked : IO.Ref Bool
+  stuck : IO.Ref Bool
+  /-- The run it is in, to tell late news of an earlier one. -/
+  run : IO.Ref Nat
+
+structure Pool where
+  spec : WorkerSpec
+  dir : String
+  insts : Array Inst
+  rr : IO.Ref Nat
+  ready : Bell
+  stop : Stop
+  restarts : IO.Ref Nat
+  /-- Supervisors still running. -/
+  alive : IO.Ref Nat
+  gone : Bell
+
+def nextPool : IO Nat := do
+  -- the pool numbers of this process: the clock never repeats
+  monoUs
+
+namespace Inst
+
+def new (dir : String) (i : Nat) : IO Inst := do
+  let up ← IO.mkRef false
+  let idle ← IO.mkRef []
+  let fl ← IO.mkRef 0
+  let now ← nowMs
+  let lu ← IO.mkRef now
+  let sl ← IO.mkRef false
+  let bell ← Bell.new
+  let ra ← IO.mkRef false
+  let st ← IO.mkRef false
+  let run ← IO.mkRef 0
+  return ⟨i, dir ++ "/" ++ toString i ++ ".sock", up, idle, fl, lu, sl, bell, ra, st, run⟩
+
+def closeAll : List Conn → Co Unit
+  | [] => pure ()
+  | c :: cs => do
+    c.close
+    closeAll cs
+
+/-- Forgets the connections to a process that is gone. -/
+def dropConns (x : Inst) : Co Unit := do
+  let cs ← io x.idle.get
+  io (x.idle.set [])
+  closeAll cs
+
+/-- A connection to the process, an idle one if there is; whether it is new. -/
+partial def conn (x : Inst) : Co (Conn × Bool) := do
+  match ← io x.idle.get with
+  | c :: rest => do
+    io (x.idle.set rest)
+    let stale ← io (C.connStale (u c.h))
+    if stale.val == 0 then return (c, false)
+    c.close
+    x.conn
+  | [] => do
+    let c ← dialUnix x.sock
+    return (c, true)
+
+/-- A finished connection: kept for the next request when it can be. -/
+def giveBack (x : Inst) (c : Conn) (keep : Bool) : Co Unit := do
+  let up ← io x.up.get
+  let left ← io c.inp.len
+  let n ← io x.idle.get
+  if keep && up && left == 0 && n.length < 256 then io (x.idle.set (c :: n))
+  else c.close
+
+def leave (x : Inst) : IO Unit := do
+  x.inflight.modify (fun n => n - 1)
+  let now ← nowMs
+  x.lastUsed.set now
+
+/-- Sends the head and the body. The body goes in a task of its own, so that
+a Worker can answer while it still reads. -/
+def sendReq (c : Conn) (method target : String) (hs : Headers) (body : Option Source) : Co (IO.Ref Bool) := do
+  io (putReqHead c method target (("host", "worker") :: hs) ((body.getD Source.empty).len) body.isSome)
+  let done ← io (IO.mkRef true)
+  match body with
+  | none => c.flush
+  | some s =>
+    if s.len == some 0 then c.flush
+    else do
+      io (done.set false)
+      spawn (do
+        match ← (sendBody c s s.len.isNone).attempt with
+        | .ok _ => io (done.set true)
+        | .error _ => pure ())
+  return done
+
+/-- One request to the process. The reply's body has to be read to its end
+or given up; then run the second result. -/
+partial def request (x : Inst) (method target : String) (hs : Headers) (body : Option Source) : Co (Reply × Co Unit) := do
+  let (c, fresh) ← x.conn
+  let sent ← (do
+    let done ← sendReq c method target hs body
+    let r ← readReply c method
+    return (done, r) : Co (IO.Ref Bool × Reply)).attempt
+  match sent with
+  | .error e => do
+    c.close
+    -- an idle connection may have been closed while the request was on its way
+    let up ← io x.up.get
+    if !fresh && body.isNone && up then x.request method target hs body
+    else raise e
+  | .ok (done, r) => do
+    let ended ← io (IO.mkRef (r.body.len == some 0))
+    let src : Source := ⟨fun b => do
+      let more ← r.body.next b
+      if !more then io (ended.set true)
+      return more, r.body.len⟩
+    let over ← io (IO.mkRef false)
+    let fin : Co Unit := do
+      if !(← io over.get) then
+        io (over.set true)
+        let e ← io ended.get
+        let d ← io done.get
+        x.giveBack c (e && d && r.keep)
+    return ({ r with body := src }, fin)
+
+end Inst
+
+namespace Pool
+
+def size (p : Pool) : Nat := p.insts.size
+
+def readyCount (p : Pool) : IO Nat := do
+  let mut n := 0
+  for x in p.insts.toList do
+    if (← x.up.get) then n := n + 1
+  return n
+
+def sleepingCount (p : Pool) : IO Nat := do
+  let mut n := 0
+  for x in p.insts.toList do
+    if (← x.sleeping.get) then n := n + 1
+  return n
+
+/-- The first process that is up, from number `s` on. -/
+def firstUp (p : Pool) (s : Nat) : Nat → IO (Option Inst)
+  | 0 => pure none
+  | k + 1 => do
+    match p.insts.get? (s % p.insts.size) with
+    | none => return none
+    | some x => do
+      if (← x.up.get) then return some x
+      else firstUp p (s + 1) k
+
+def tryPick (p : Pool) (affinity : Option Nat) : IO (Option Inst) := do
+  match affinity with
+  | some i => p.firstUp (i % p.insts.size) 1
+  | none => do
+    let s ← p.rr.get
+    p.rr.set (s + 1)
+    p.firstUp s p.insts.size
+
+partial def pickUntil (p : Pool) (affinity : Option Nat) (deadline : Nat) : Co Inst := do
+  match ← io (p.tryPick affinity) with
+  | some x => do
+    io (x.inflight.add 1)
+    return x
+  | none => do
+    if (← io p.stop.isSet.get) then bail ⟨502, "Worker 已經關閉"⟩
+    let now ← io nowMs
+    if now ≥ deadline then bail ⟨502, "Worker 程序 30 秒內沒有啟動完成"⟩
+    -- one that sleeps wakes up for the request
+    for x in p.insts.toList do
+      let wanted := match affinity with
+        | some i => i % p.insts.size == x.i
+        | none => true
+      let asleep ← io x.sleeping.get
+      if wanted && asleep then
+        io (x.sleeping.set false)
+        ring x.bell
+    p.ready.waitMs 1000
+    p.pickUntil affinity deadline
+
+/-- A process to send a request to; `affinity` always names the same one
+(Durable Objects). Call `leave` on it when the request is over. -/
+def pick (p : Pool) (affinity : Option Nat) : Co Inst := do
+  let now ← io nowMs
+  p.pickUntil affinity (now + 30000)
+
+/-- Runs one request on some process; the second result ends it. -/
+def request (p : Pool) (affinity : Option Nat) (method target : String) (hs : Headers) (body : Option Source) : Co (Reply × Co Unit) := do
+  let x ← p.pick affinity
+  match ← (x.request method target hs body).attempt with
+  | .ok (r, fin) => return (r, do
+      fin
+      io x.leave)
+  | .error e => do
+    io x.leave
+    raise e
+
+def restart (p : Pool) : Co Unit := do
+  for x in p.insts.toList do
+    io (x.restartAsked.set true)
+    ring x.bell
+
+/-- Ends the processes; they are not started again. -/
+def close (p : Pool) : Co Unit := do
+  p.stop.set
+  for x in p.insts.toList do
+    ring x.bell
+
+/-- What the environment of a Worker may hold of ours: no secrets. -/
+def passed : List String := ["PATH", "HOME", "LANG", "LC_ALL", "TZ", "NODE_ENV", "TMPDIR"]
+
+def spawnError (s : WorkerSpec) (e : Err) : IO String := do
+  let cwd ← Fs.isDir s.cwd
+  let host ← Fs.isFile s.hostJs
+  return (
+    if !cwd then s!"找不到應用資料夾 {s.cwd}（被移動或刪除了？改好設定後重開 leecloud）"
+    else if !host then s!"找不到 leecloud 的執行環境 {s.hostJs}"
+    else if e.code == 404 then s!"找不到 Node.js：{s.node}（leecloud.toml 的 node 設定）"
+    else s!"無法啟動 Node.js（{s.node}）：{e.msg}")
+
+def command (p : Pool) (x : Inst) : Co Cmd := do
+  let s := p.spec
+  let env ← io (passEnv passed)
+  let cmd : Cmd := { Cmd.of ([s.node, "--disable-warning=MODULE_TYPELESS_PACKAGE_JSON", "--disable-warning=ExperimentalWarning",
+      "--experimental-transform-types", "--enable-source-maps"] ++ s.nodeArgs ++ [s.hostJs]) with
+    env := env ++ ["LEECLOUD_SPEC=" ++ s.spec, s!"LEECLOUD_INSTANCE={x.i}", "LEECLOUD_SOCKET=" ++ x.sock],
+    cwd := some s.cwd }
+  match s.cage with
+  | some f => f p.dir cmd
+  | none => return cmd
+
+/-- Every second: is the process still answering, has it been idle for long? -/
+partial def watch (p : Pool) (x : Inst) (run : Nat) (asleep : IO.Ref Bool) : Co Unit := do
+  sleepMs 1000
+  let cur ← io x.run.get
+  if cur != run then return ()
+  let up ← io x.up.get
+  if up then
+    if p.spec.maxBlockMs > 0 then
+      let r ← (timeout p.spec.maxBlockMs (do
+        let (r, fin) ← x.request "GET" "/__leecloud/ping" [("x-leecloud-kind", "ping"), ("x-leecloud-token", p.spec.token)] none
+        let _ ← (r.body.text).attempt
+        fin)).attempt
+      let cur ← io x.run.get
+      let late := match r with
+        | .ok none => true
+        | _ => false
+      if late && cur == run then
+        io (x.stuck.set true)
+        ring x.bell
+    let used ← io x.lastUsed.get
+    let fl ← io x.inflight.get
+    let now ← io nowMs
+    let limit := match p.spec.idleTimeout with
+      | some s => s * 1000
+      | none => 0
+    if limit > 0 && fl == 0 && now - used ≥ limit then
+      io (asleep.set true)
+      ring x.bell
+  p.watch x run asleep
+
+/-- Rings the bell of the instance when its process has ended. -/
+def tellEnd (pr : Proc) (x : Inst) (ended : IO.Ref Bool) : Co Unit := do
+  let _ ← pr.wait
+  io (ended.set true)
+  ring x.bell
+
+/-- Waits for something to do about a running process: 1 it ended, 2 stuck,
+3 restart, 4 stop, 5 sleep. -/
+partial def nextEvent (p : Pool) (x : Inst) (ended asleep : IO.Ref Bool) : Co Nat := do
+  let r ← io (do
+    if (← p.stop.isSet.get) then return 4
+    if (← ended.get) then return 1
+    if (← x.stuck.get) then return 2
+    if (← x.restartAsked.get) then return 3
+    if (← asleep.get) then return 5
+    return 0 : IO Nat)
+  if r > 0 then return r
+  x.bell.wait
+  p.nextEvent x ended asleep
+
+/-- One run of the process, from its start to its end; which event ended it. -/
+def runOnce (p : Pool) (x : Inst) (tag : String) : Co Nat := do
+  let s := p.spec
+  io (Fs.remove x.sock)
+  let cmd ← p.command x
+  let pr ← Proc.start cmd
+  let run ← io (do
+    let r ← x.run.get
+    x.run.set (r + 1)
+    x.stuck.set false
+    x.restartAsked.set false
+    return r + 1)
+  let stdin ← io (pr.pipe 0)
+  let out ← io (pr.pipe 1)
+  let err ← io (pr.pipe 2)
+  let ended ← io (IO.mkRef false)
+  let asleep ← io (IO.mkRef false)
+  let rt ← theRt
+  spawn (pipeLines out (fun l => do
+    if l.startsWith "LEECLOUD_READY" then
+      let cur ← x.run.get
+      if cur == run then
+        x.up.set true
+        let now ← nowMs
+        x.lastUsed.set now
+        rt.ring p.ready
+    else s.logs.push "console" l true))
+  spawn (pipeLines err (fun l => s.logs.push "error" l true))
+  spawn (tellEnd pr x ended)
+  spawn (p.watch x run asleep)
+  let ev ← p.nextEvent x ended asleep
+  io (x.up.set false)
+  io (x.run.modify (· + 1))
+  if ev == 2 then io (logError s!"[{tag}] Worker 程序超過 {s.maxBlockMs / 1000} 秒沒有回應（可能是無窮迴圈），強制重開")
+  if ev == 3 then io (logInfo s!"[{tag}] 程式碼有變動，重新載入")
+  if ev == 5 then
+    io (logInfo s!"[{tag}] 閒置太久，停掉 Worker 程序（scale to zero）")
+    io (x.sleeping.set true)
+  if ev != 1 then io (pr.kill true)
+  let st ← pr.wait
+  if ev == 1 then io (logWarn s!"[{tag}] Worker 程序結束（{st}），重新啟動")
+  io (C.fdClose (u stdin))
+  io pr.free
+  x.dropConns
+  return ev
+
+/-- Sleeps unless the pool stops first. -/
+def rest (p : Pool) (ms : Nat) : Co Unit := do
+  let _ ← p.stop.sleep ms
+  return ()
+
+partial def awaitWake (p : Pool) (x : Inst) : Co Unit := do
+  let s ← io x.sleeping.get
+  let stop ← io p.stop.isSet.get
+  let re ← io x.restartAsked.get
+  if s && !stop && !re then
+    x.bell.wait
+    p.awaitWake x
+
+/-- Keeps one process running until the pool stops. -/
+partial def supervise (p : Pool) (x : Inst) (tag : String) (backoff : Nat) : Co Unit := do
+  let slept ← io x.sleeping.get
+  p.awaitWake x
+  if (← io p.stop.isSet.get) then return ()
+  if slept then
+    io (x.sleeping.set false)
+    io (logInfo s!"[{tag}] 喚醒 Worker 程序（冷啟動）")
+  let t0 ← io nowMs
+  match ← (p.runOnce x tag).attempt with
+  | .error e => do
+    let m ← io (spawnError p.spec e)
+    io (logError s!"[{tag}] {m}")
+    io (p.spec.logs.push "error" m false)
+    io (p.restarts.add 1)
+    p.rest 5000
+    p.supervise x tag backoff
+  | .ok ev => do
+    let t1 ← io nowMs
+    if ev == 5 then p.supervise x tag 200
+    else do
+      io (p.restarts.add 1)
+      let next := if ev == 3 || t1 - t0 > 10000 then 200 else Nat.min (backoff * 2) 5000
+      if ev != 3 && ev != 4 then p.rest next
+      p.supervise x tag next
+
+/-- Starts `n` processes. -/
+def start (spec : WorkerSpec) (n : Nat) : Co Pool := do
+  let n := Nat.max n 1
+  let id ← io nextPool
+  let dir := s!"{spec.sockDir}/w{id}"
+  Fs.mkdirs dir
+  let mut xs : List Inst := []
+  for i in List.range n do
+    let x ← io (Inst.new dir i)
+    xs := xs ++ [x]
+  let rr ← io (IO.mkRef 0)
+  let ready ← io Bell.new
+  let stop ← io Stop.new
+  let re ← io (IO.mkRef 0)
+  let alive ← io (IO.mkRef n)
+  let gone ← io Bell.new
+  let p : Pool := ⟨spec, dir, xs.toArray, rr, ready, stop, re, alive, gone⟩
+  match spec.beside with
+  | some f => spawn (f dir stop)
+  | none => pure ()
+  for x in xs do
+    let tag := if n > 1 then s!"{spec.app}#{x.i}" else spec.app
+    spawn (do
+      let _ ← (p.supervise x tag 200).attempt
+      io (p.alive.modify (· - 1))
+      let left ← io p.alive.get
+      if left == 0 then io (Fs.removeAll dir)
+      ring p.gone)
+  return p
+
+/-- Waits until the processes are gone (at most 3 seconds). -/
+partial def join (p : Pool) (tries : Nat) : Co Unit := do
+  let n ← io p.alive.get
+  if n > 0 && tries > 0 then
+    p.gone.waitMs 100
+    p.join (tries - 1)
+
+end Pool

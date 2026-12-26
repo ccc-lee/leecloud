@@ -1,0 +1,157 @@
+/-!
+Child processes.
+-/
+
+import Fs
+
+structure Proc where
+  h : Nat
+  pid : Nat
+
+instance : Inhabited Proc := ⟨⟨0, 0⟩⟩
+
+/-- How to start one. `env`: `K=V`, all it gets (nothing is inherited). -/
+structure Cmd where
+  argv : List String
+  env : List String
+  cwd : Option String
+  /-- uid and gid to become. -/
+  user : Option (Nat × Nat)
+  /-- A `cgroup.procs` file to join. -/
+  cgroup : Option String
+  /-- A descriptor the child gets as number 10. -/
+  keep : Option Nat
+
+def Cmd.of (argv : List String) : Cmd := ⟨argv, [], none, none, none, none⟩
+
+namespace Proc
+
+def spawnIO (c : Cmd) : IO (Res Proc) := do
+  let p ← C.procNew
+  for a in c.argv do C.procArg p a
+  for e in c.env do C.procEnv p e
+  match c.cwd with
+  | some d => C.procCwd p d
+  | none => pure ()
+  match c.user with
+  | some (uid, gid) => C.procUser p (u uid) (u gid)
+  | none => pure ()
+  match c.cgroup with
+  | some g => C.procCgroup p g
+  | none => pure ()
+  match c.keep with
+  | some fd => C.procKeep p (u fd)
+  | none => pure ()
+  let ok ← C.procStart p
+  if ok.val == 1 then
+    let pid ← C.procPid p
+    return .ok ⟨p.val, pid.val⟩
+  else
+    let m ← C.err
+    C.procFree p
+    return .error ⟨if ok.val == 2 then 404 else 500, m⟩
+
+/-- Starts a process; an error with code 404 when the program isn't there. -/
+def start (c : Cmd) : Co Proc := tryIO (spawnIO c)
+
+/-- Pipe `k` (0 stdin, 1 stdout, 2 stderr) of the child; the caller closes it. -/
+def pipe (p : Proc) (k : Nat) : IO Nat := do
+  let r ← C.procPipe (u p.h) (u k)
+  pure (r.val - 1)
+
+/-- The exit status once it ended (128 + n after signal n). -/
+def status? (p : Proc) : IO (Option Nat) := do
+  let r ← C.procPoll (u p.h)
+  pure (if r.val == 0 then none else some (r.val - 1))
+
+def kill (p : Proc) (hard : Bool) : IO Unit := C.procKill (u p.h) (u (if hard then 1 else 0))
+def free (p : Proc) : IO Unit := C.procFree (u p.h)
+
+def childBell : Co Unit unfolding Co := fun rt k => rt.child.update (fun l => k (.ok ()) :: l)
+
+/-- Waits for the end; the exit status. -/
+partial def wait (p : Proc) : Co Nat := do
+  match ← io p.status? with
+  | some s => return s
+  | none => do
+    childBell
+    p.wait
+
+end Proc
+
+/-- Closes a descriptor that tasks may wait on. -/
+def closeFd (fd : Nat) : Co Unit := do
+  let rt ← theRt
+  io (rt.forget fd)
+  io (C.fdClose (u fd))
+
+partial def takeLines (b : Buf) (f : String → IO Unit) : IO Unit := do
+  match ← b.find? 0 "\n" with
+  | none => pure ()
+  | some i => do
+    let s ← b.str 0 i
+    b.drop (i + 1)
+    f (if s.endsWith "\r" then s.dropRight 1 else s)
+    takeLines b f
+
+/-- Hands over each line of a pipe until its end, then closes it. -/
+partial def eachLine (fd : Nat) (b : Buf) (f : String → IO Unit) : Co Unit := do
+  waitFd fd 0
+  let r ← io (C.fdRead (u fd) (u b.h))
+  io (takeLines b f)
+  if r.val == 0 then
+    let n ← io b.len
+    if n > 0 then
+      let s ← io b.text
+      io (f s)
+    return ()
+  eachLine fd b f
+
+def pipeLines (fd : Nat) (f : String → IO Unit) : Co Unit := do
+  let _ ← (scoped (fun b => eachLine fd b f)).attempt
+  closeFd fd
+
+/-- What a child inherits when it should see our environment. -/
+def passEnv (names : List String) : IO (List String) := do
+  let mut out : List String := []
+  for n in names do
+    match ← Fs.env? n with
+    | some v => out := out ++ [n ++ "=" ++ v]
+    | none => pure ()
+  return out
+
+partial def readAllPipe (fd : Nat) (b : Buf) : Co Unit := do
+  waitFd fd 0
+  let r ← io (C.fdRead (u fd) (u b.h))
+  if r.val == 0 then return ()
+  readAllPipe fd b
+
+/-- Runs a program to its end: status, standard output, standard error. -/
+def runCmd (c : Cmd) (stdin : String) : Co (Nat × String × String) := do
+  let p ← Proc.start c
+  let i ← io (p.pipe 0)
+  let o ← io (p.pipe 1)
+  let e ← io (p.pipe 2)
+  io (do
+    if !stdin.isEmpty then
+      let _ ← C.writeStr (u i) stdin
+      pure ()
+    C.fdClose (u i))
+  let err ← io Buf.new
+  let bell ← io Bell.new
+  let done ← io (IO.mkRef false)
+  spawn (do
+    let _ ← (readAllPipe e err).attempt
+    closeFd e
+    io (done.set true)
+    ring bell)
+  let out ← scoped (fun b => do
+    let _ ← (readAllPipe o b).attempt
+    closeFd o
+    io b.text)
+  if !(← io done.get) then bell.wait
+  let s ← p.wait
+  io p.free
+  let et ← io err.text
+  io err.free
+  return (s, out, et)

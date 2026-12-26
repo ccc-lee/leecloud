@@ -1,0 +1,105 @@
+/-!
+Reverse proxies we trust (`trusted_proxies`): only a request from one of them
+may say who the client is (`X-Forwarded-For`, `X-Forwarded-Proto`, and
+Cloudflare's `CF-Connecting-IP`).
+-/
+
+import Http
+import Fs
+
+/-- An address block: its 16 bytes (IPv4 as `::ffff:a.b.c.d`), how many bits count. -/
+structure Net where
+  bytes : List Nat
+  bits : Nat
+  cloudflare : Bool
+
+abbrev Trusted := List Net
+
+/-- https://www.cloudflare.com/ips/ -/
+def cloudflareNets : List String := ["173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22", "103.31.4.0/22",
+  "141.101.64.0/18", "108.162.192.0/18", "190.93.240.0/20", "188.114.96.0/20", "197.234.240.0/22", "198.41.128.0/17",
+  "162.158.0.0/15", "104.16.0.0/13", "104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22", "2400:cb00::/32",
+  "2606:4700::/32", "2803:f800::/32", "2405:b500::/32", "2405:8100::/32", "2a06:98c0::/29", "2c0f:f248::/32"]
+
+/-- The 16 bytes of an address; `none` when it isn't one. -/
+def ipBytes (s : String) : IO (Option (List Nat)) := do
+  let k ← C.isIp s
+  if k.val == 0 then return none
+  let mut out : List Nat := []
+  for i in List.range 16 do
+    let b ← C.ipByte s (u (15 - i))
+    out := b.val :: out
+  return some out
+
+def Net.parse (cf : Bool) (s : String) : Co Net := do
+  let (a, b) := match s.indexOf? "/" with
+    | some i => (s.take i, some (s.drop (i + 1)))
+    | none => (s, none)
+  let fam ← io (C.isIp a.trim)
+  match ← io (ipBytes a.trim) with
+  | none => raiseMsg s!"trusted_proxies 的位址不對：{s}"
+  | some bytes => do
+    let max := if fam.val == 4 then 32 else 128
+    let bits := match b with
+      | none => some max
+      | some t => t.toNat?
+    match bits with
+    | none => raiseMsg s!"trusted_proxies 的遮罩不對：{s}"
+    | some n =>
+      if n > max then raiseMsg s!"trusted_proxies 的遮罩不對：{s}"
+      else return ⟨bytes, n + (128 - max), cf⟩
+
+/-- The first `bits` bits agree. -/
+def sameBits : Nat → List Nat → List Nat → Bool
+  | bits, a :: as, b :: bs =>
+    if bits == 0 then true
+    else if bits ≥ 8 then a == b && sameBits (bits - 8) as bs
+    else a / 2 ^ (8 - bits) == b / 2 ^ (8 - bits)
+  | _, _, _ => true
+
+namespace Trusted
+
+def new (list : List String) : Co Trusted := do
+  let mut out : List Net := []
+  for s in list do
+    if s.toLower == "cloudflare" then
+      for c in cloudflareNets do
+        let n ← Net.parse true c
+        out := out ++ [n]
+    else
+      let n ← Net.parse false s
+      out := out ++ [n]
+  return out
+
+def find (t : Trusted) (ip : String) : IO (Option Net) := do
+  match ← ipBytes ip with
+  | none => return none
+  | some b => return List.find? (fun (n : Net) => sameBits n.bits n.bytes b) t
+
+/-- From the right, the first address that is no proxy of ours. -/
+def client (t : Trusted) : List String → IO (Option String)
+  | [] => pure none
+  | ip :: rest => do
+    match ← find t ip with
+    | none => return some ip
+    | some _ => client t rest
+
+/-- The client's address, and the scheme a trusted proxy reports. -/
+def resolve (t : Trusted) (peer : String) (hs : Headers) : IO (String × Option String) := do
+  match ← find t peer with
+  | none => return (peer, none)
+  | some net => do
+    let proto := (((Headers.getD hs "x-forwarded-proto" "").splitOn ",").getD 0 "").trim.toLower
+    let proto := if proto == "http" || proto == "https" then some proto else none
+    let cf := (Headers.getD hs "cf-connecting-ip" "").trim
+    if net.cloudflare && (← C.isIp cf).val != 0 then return (cf, proto)
+    let all := ((Headers.all hs "x-forwarded-for").map (fun v => (v.splitOn ",").map String.trim)).flatten
+    let mut chain : List String := []
+    for ip in all do
+      let ok ← C.isIp ip
+      if ok.val != 0 then chain := ip :: chain
+    match ← client t chain with
+    | some ip => return (ip, proto)
+    | none => return (chain.getLastD peer, proto)
+
+end Trusted

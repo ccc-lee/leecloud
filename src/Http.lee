@@ -1,0 +1,613 @@
+/-!
+HTTP/1.1: the server side (keep-alive, streaming bodies both ways, upgrade)
+and the client side. Bodies are never held in memory unless someone asks.
+Header names are lower case.
+-/
+
+import Conn
+import Json
+
+abbrev Headers := List (String × String)
+
+def Headers.get? (hs : Headers) (name : String) : Option String :=
+  match hs with
+  | [] => none
+  | (k, v) :: rest => if k == name then some v else Headers.get? rest name
+
+def Headers.getD (hs : Headers) (name d : String) : String := (Headers.get? hs name).getD d
+def Headers.all (hs : Headers) (name : String) : List String :=
+  hs.filterMap (fun p => if p.1 == name then some p.2 else none)
+def Headers.del (hs : Headers) (name : String) : Headers := hs.filter (fun p => p.1 != name)
+def Headers.set (hs : Headers) (name v : String) : Headers := Headers.del hs name ++ [(name, v)]
+
+/-! ## Bodies -/
+
+/-- A stream of bytes: `next b` appends some to `b`; false at the end. -/
+structure Source where
+  next : Buf → Co Bool
+  len : Option Nat
+
+def Source.empty : Source := ⟨fun _ => pure false, some 0⟩
+instance : Inhabited Source := ⟨Source.empty⟩
+
+partial def Source.readInto (s : Source) (b : Buf) (limit : Nat) : Co Unit := do
+  if (← s.next b) then
+    if (← io b.len) > limit then bail ⟨413, "內容太大"⟩
+    s.readInto b limit
+
+def bigLimit : Nat := 1073741824
+
+/-- The whole body as JSON. -/
+def Source.json (s : Source) : Co J := scoped (fun b => do
+  s.readInto b bigLimit
+  tryIO (J.parseBuf b false))
+
+def Source.text (s : Source) : Co String := scoped (fun b => do
+  s.readInto b bigLimit
+  io b.text)
+
+partial def Source.discard (s : Source) (left : Nat) : Co Bool := scoped (fun b => do
+  if (← s.next b) then
+    let n ← io b.len
+    if n ≥ left then return false
+    s.discard (left - n)
+  else return true)
+
+/-- `n` bytes of a connection. -/
+def lenSource (c : Conn) (n : Nat) : IO Source := do
+  let left ← IO.mkRef n
+  return ⟨fun b => do
+    let l ← io left.get
+    if l == 0 then return false
+    let more ← c.ready
+    if !more then bail ⟨502, "內容傳到一半就斷了"⟩
+    let k ← io (b.take c.inp l)
+    io (left.set (l - k))
+    return true, some n⟩
+
+/-- Everything until the connection ends. -/
+def eofSource (c : Conn) : Source := ⟨fun b => do
+  let more ← c.ready
+  if !more then return false
+  let _ ← io (b.take c.inp nowhere)
+  return true, none⟩
+
+def hexNat (s : String) : Option Nat :=
+  if s.isEmpty then none
+  else s.data.foldl (fun acc c => match acc, J.hexDigit c.toNat with
+    | some n, some d => some (n * 16 + d)
+    | _, _ => none) (some 0)
+
+partial def skipTrailers (c : Conn) : Co Unit := do
+  let l ← c.line
+  if !l.isEmpty then skipTrailers c
+
+/-- The state of a chunked body: bytes left in the chunk; the first chunk
+has no line end before it. -/
+structure Chunks where
+  left : Nat
+  first : Bool
+  done : Bool
+
+instance : Inhabited Chunks := ⟨⟨0, true, false⟩⟩
+
+partial def chunkedNext (c : Conn) (st : IO.Ref Chunks) (b : Buf) : Co Bool := do
+  let s ← io st.get
+  if s.done then return false
+  if s.left == 0 then
+    if !s.first then
+      let _ ← c.line
+    let l ← c.line
+    match hexNat ((l.takeWhile (fun ch => ch != ';')).trim) with
+    | none => raise ⟨400, "chunked 格式不對"⟩
+    | some 0 => do
+      skipTrailers c
+      io (st.set ⟨0, false, true⟩)
+      return false
+    | some n => do
+      io (st.set ⟨n, false, false⟩)
+      chunkedNext c st b
+  else do
+    let more ← c.ready
+    if !more then bail ⟨502, "內容傳到一半就斷了"⟩
+    let k ← io (b.take c.inp s.left)
+    io (st.set ⟨s.left - k, false, false⟩)
+    return true
+
+def chunkedSource (c : Conn) : IO Source := do
+  let st ← IO.mkRef (⟨0, true, false⟩ : Chunks)
+  return ⟨chunkedNext c st, none⟩
+
+/-- The bytes of a buffer, which is freed when read. -/
+def bufSource (b : Buf) (n : Nat) : IO Source := do
+  let gone ← IO.mkRef false
+  return ⟨fun out => do
+    if (← io gone.get) then return false
+    io (do
+      gone.set true
+      out.putAll b
+      b.free)
+    return true, some n⟩
+
+def textSource (s : String) : IO Source := do
+  let b ← Buf.ofString s
+  let n ← b.len
+  bufSource b n
+
+/-- `n` bytes of an open file from `off`; closes it at the end. -/
+def fileSource (fd off n : Nat) : IO Source := do
+  let at_ ← IO.mkRef off
+  return ⟨fun out => do
+    let o ← io at_.get
+    let left := off + n - o
+    if left == 0 then return false
+    let k ← io (C.pread (u fd) (u out.h) (u o) (u (Nat.min left 131072)))
+    if k.val == 0 then bail ⟨500, "檔案變短了"⟩
+    io (at_.set (o + k.val))
+    return true, some n⟩
+
+/-! ## Requests and responses -/
+
+structure Req where
+  method : String
+  /-- The path as sent, still percent-encoded. -/
+  path : String
+  /-- After the `?`, without it. -/
+  query : Option String
+  headers : Headers
+  body : Source
+  peer : String
+  tls : Bool
+  /-- `ctx.props` of a service binding (JSON), set only by leecloud. -/
+  props : Option String
+
+instance : Inhabited Req := ⟨⟨"GET", "/", none, [], Source.empty, "127.0.0.1", false, none⟩⟩
+
+def Req.target (r : Req) : String := match r.query with
+  | some q => r.path ++ "?" ++ q
+  | none => r.path
+
+inductive Body where
+  | none
+  | text (s : String)
+  /-- A buffer that is freed once sent. -/
+  | buf (b : Buf)
+  /-- A buffer that stays (a cache entry). -/
+  | shared (b : Buf)
+  /-- A stream, and what to do when it ended or broke. -/
+  | stream (s : Source) (fin : Co Unit)
+
+instance : Inhabited Body := ⟨.none⟩
+
+structure Resp where
+  status : Nat
+  headers : Headers
+  body : Body
+  /-- 101: what to do with the connection once the head is sent. -/
+  upgrade : Option (Conn → Co Unit)
+  /-- A static file (for the statistics). -/
+  asset : Bool
+
+instance : Inhabited Resp := ⟨⟨200, [], .none, none, false⟩⟩
+
+namespace Resp
+def empty (status : Nat) : Resp := ⟨status, [], .none, none, false⟩
+def text (status : Nat) (s : String) : Resp := ⟨status, [("content-type", "text/plain; charset=utf-8")], .text s, none, false⟩
+def html (s : String) : Resp := ⟨200, [("content-type", "text/html; charset=utf-8")], .text s, none, false⟩
+def json (status : Nat) (j : J) : IO Resp := do
+  let b ← Buf.new
+  j.put b
+  return ⟨status, [("content-type", "application/json")], .buf b, none, false⟩
+def ofErr (e : Err) : IO Resp := Resp.json e.code (.obj [("error", .str e.msg)])
+def with_ (r : Resp) (k v : String) : Resp := { r with headers := Headers.set r.headers k v }
+end Resp
+
+/-- Releases a response that will not be sent. -/
+def Resp.discard (r : Resp) : Co Unit := do
+  match r.body with
+  | .buf b => io b.free
+  | .stream _ fin => fin
+  | _ => return ()
+
+def reason (n : Nat) : String :=
+  match n with
+  | 100 => "Continue" | 101 => "Switching Protocols" | 200 => "OK" | 201 => "Created" | 202 => "Accepted"
+  | 204 => "No Content" | 206 => "Partial Content" | 301 => "Moved Permanently" | 302 => "Found"
+  | 303 => "See Other" | 304 => "Not Modified" | 307 => "Temporary Redirect" | 308 => "Permanent Redirect"
+  | 400 => "Bad Request" | 401 => "Unauthorized" | 403 => "Forbidden" | 404 => "Not Found"
+  | 405 => "Method Not Allowed" | 409 => "Conflict" | 411 => "Length Required" | 412 => "Precondition Failed"
+  | 413 => "Payload Too Large" | 416 => "Range Not Satisfiable" | 426 => "Upgrade Required"
+  | 429 => "Too Many Requests" | 431 => "Request Header Fields Too Large"
+  | 500 => "Internal Server Error" | 501 => "Not Implemented" | 502 => "Bad Gateway"
+  | 503 => "Service Unavailable" | 504 => "Gateway Timeout"
+  | _ => "Status"
+
+/-! ## Heads -/
+
+/-- The header lines of `c.inp` from byte `i` up to the blank line. -/
+partial def headerLines (b : Buf) (i : Nat) (acc : Headers) : IO Headers := do
+  let e := ((← b.find? i "\n")).getD i
+  let e' ← (do
+    let c ← b.get (e - 1)
+    return if e > i && c == 13 then e - 1 else e : IO Nat)
+  if e' ≤ i then return acc.reverse
+  match ← b.find? i ":" with
+  | none => return acc.reverse
+  | some c =>
+    if c ≥ e' then headerLines b (e + 1) acc
+    else do
+      let k ← b.lower i (c - i)
+      let v ← b.raw (c + 1) (e' - c - 1)
+      headerLines b (e + 1) ((k.trim, v.trim) :: acc)
+
+/-- The first line and the headers, taken off the input; `none` when the
+connection ended before a head began. -/
+def readHead (c : Conn) : Co (Option (String × Headers)) := do
+  match ← c.waitFor "\r\n\r\n" 0 65536 with
+  | none => return none
+  | some e => io (do
+    let e1 := (← c.inp.find? 0 "\r\n").getD 0
+    let first ← c.inp.raw 0 e1
+    let hs ← headerLines c.inp (e1 + 2) []
+    c.inp.drop (e + 4)
+    return some (first, hs))
+
+def splitTarget (t : String) : String × Option String :=
+  match t.indexOf? "?" with
+  | some i => (t.take i, some (t.drop (i + 1)))
+  | none => (t, none)
+
+/-- The body that follows a head; `resp`: until the end when it has no length. -/
+def bodyOf (c : Conn) (hs : Headers) (resp : Bool) : IO Source := do
+  if ((Headers.getD hs "transfer-encoding" "").toLower.splitOn "chunked").length > 1 then chunkedSource c
+  else match (Headers.get? hs "content-length").bind String.toNat? with
+    | some n => lenSource c n
+    | none => if resp then return eofSource c else return Source.empty
+
+/-! ## Compression -/
+
+/-- `gzip` or `br` when the client takes it. -/
+def acceptedCoding (accept : String) : Option String :=
+  let parts := (accept.splitOn ",").map (fun p => ((p.takeWhile (fun c => c != ';')).trim.toLower,
+    (p.splitOn "q=0").length > 1 && (p.splitOn "q=0.").length == 1))
+  if parts.any (fun p => p.1 == "br" && !p.2) then some "br"
+  else if parts.any (fun p => p.1 == "gzip" && !p.2) then some "gzip"
+  else none
+
+def compressible (r : Resp) : Bool :=
+  let t := (Headers.getD r.headers "content-type" "").toLower
+  r.status != 101 && r.status != 204 && r.status != 304 && r.status != 206
+    && (Headers.get? r.headers "content-encoding").isNone && (Headers.get? r.headers "content-range").isNone
+    && !(t.startsWith "text/event-stream") && !(t.startsWith "application/grpc")
+    && !(t.startsWith "video/") && !(t.startsWith "audio/") && !(t.startsWith "font/")
+    && (!(t.startsWith "image/") || t.startsWith "image/svg+xml")
+    && !(t.startsWith "application/zip") && !(t.startsWith "application/gzip") && !(t.startsWith "application/octet-stream")
+
+/-- A body run through the compressor, flushed at each piece. -/
+def zipSource (s : Source) (z : UInt64) : IO Source := do
+  let done ← IO.mkRef false
+  return ⟨fun out => scoped (fun t => do
+    if (← io done.get) then return false
+    let more ← s.next t
+    let ok ← io (C.zipRun z (u t.h) (u out.h) (u (if more then 1 else 2)))
+    if ok.val == 0 then bailMsg "壓縮失敗"
+    if !more then io (done.set true)
+    return true), none⟩
+
+/-! ## The server -/
+
+def bodySize (b : Body) : IO (Option Nat) := do
+  match b with
+  | .none => return some 0
+  | .text s => withBuf (fun t => do
+    t.put s
+    let n ← t.len
+    return some n)
+  | .buf b => do
+    let n ← b.len
+    return some n
+  | .shared b => do
+    let n ← b.len
+    return some n
+  | .stream s _ => return s.len
+
+partial def sendStream (c : Conn) (s : Source) (chunked : Bool) : Co Unit := do
+  if chunked then
+    let more ← scoped (fun t => do
+      let more ← s.next t
+      let n ← io t.len
+      io (if n > 0 then do
+        c.out.put (String.mk (Nat.toDigits 16 n))
+        c.out.put "\r\n"
+        c.out.putAll t
+        c.out.put "\r\n" else pure ())
+      return more)
+    if !more then io (c.out.put "0\r\n\r\n")
+    c.flush
+    if more then sendStream c s chunked
+  else do
+    let more ← s.next c.out
+    c.flush
+    if more then sendStream c s chunked
+
+/-- Puts a stream's compressor or finalizer to rest after `x`. -/
+def Co.after {α : Type} (x : Co α) (fin : Co Unit) : Co α := do
+  let r ← x.attempt
+  let _ ← fin.attempt
+  ofRes r
+
+/-- The status line and the headers. `size`: the body's length if known. -/
+def putRespHead (out : Buf) (r : Resp) (head keep old : Bool) (code : Option String) (size : Option Nat) : IO Unit := do
+  out.put s!"HTTP/1.1 {r.status} {reason r.status}\r\n"
+  for (k, v) in r.headers do
+    if k != "connection" && k != "transfer-encoding" && k != "content-length" then
+      out.put k
+      out.put ": "
+      out.put v
+      out.put "\r\n"
+  if r.status == 101 then out.put "connection: Upgrade\r\n\r\n"
+  else do
+    let own := Headers.get? r.headers "content-length"
+    let len : String := match code with
+      | some e => s!"content-encoding: {e}\r\nvary: accept-encoding\r\ntransfer-encoding: chunked\r\n"
+      | none =>
+        if head && own.isSome then "content-length: " ++ own.getD "" ++ "\r\n"
+        else if r.status == 204 || r.status == 304 then ""
+        else match size with
+          | some n => "content-length: " ++ toString n ++ "\r\n"
+          -- an HTTP/1.0 client reads until the connection closes
+          | none => if old then "" else "transfer-encoding: chunked\r\n"
+    out.put len
+    if (Headers.get? r.headers "date").isNone then
+      let d ← C.httpDate
+      out.put ("date: " ++ d ++ "\r\n")
+    out.put (if keep then "\r\n" else "connection: close\r\n\r\n")
+
+/-- A body as a stream (for the compressor), and what to do at its end. -/
+def Body.source (b : Body) : Co (Source × Co Unit) := do
+  match b with
+  | .none => return (Source.empty, pure ())
+  | .text s => do
+    let x ← io (textSource s)
+    return (x, pure ())
+  | .buf b => do
+    let n ← io b.len
+    let x ← io (bufSource b n)
+    return (x, pure ())
+  | .shared b => do
+    let t ← io Buf.new
+    io (t.putAll b)
+    let n ← io t.len
+    let x ← io (bufSource t n)
+    return (x, pure ())
+  | .stream s f => return (s, f)
+
+/-- Sends the body through a compressor. -/
+def sendZipped (c : Conn) (b : Body) (code : String) : Co Unit := do
+  let br := code == "br"
+  let z ← io (C.zipNew (u (if br then 2 else 1)) (u (if br then 4 else 6)))
+  let (src, fin) ← b.source
+  let zs ← io (zipSource src z)
+  (sendStream c zs true).after (do
+    io (C.zipFree z)
+    fin)
+
+def sendPlain (c : Conn) (b : Body) (old : Bool) : Co Unit := do
+  match b with
+  | .none => c.flush
+  | .text s => c.send s
+  | .buf b => do
+    io (c.out.putAll b)
+    io b.free
+    c.flush
+  | .shared b => do
+    io (c.out.putAll b)
+    c.flush
+  | .stream s fin => (sendStream c s (s.len.isNone && !old)).after fin
+
+/-- Sends a response. `coding`: the client's Accept-Encoding, when bodies
+may be compressed. `old`: the client speaks HTTP/1.0. -/
+def writeResp (c : Conn) (r : Resp) (head keep old : Bool) (coding : Option String) : Co Unit := do
+  let size ← io (bodySize r.body)
+  let small := match size with
+    | some n => decide (n < 32)
+    | none => false
+  let code : Option String := if small || head || old || !compressible r then none else coding.bind acceptedCoding
+  io (putRespHead c.out r head keep old code size)
+  if head || r.status == 204 || r.status == 304 || r.status == 101 then
+    (c.flush).after r.discard
+  else match code with
+    | some e => sendZipped c r.body e
+    | none => sendPlain c r.body old
+
+/-- `http://host/path` as `/path`. -/
+def originForm (t : String) : String :=
+  if t.startsWith "http://" || t.startsWith "https://" then
+    let p := ((t.splitOn "://").getD 1 "").dropWhile (fun ch => ch != '/')
+    if p.isEmpty then "/" else p
+  else t
+
+structure ServerOpts where
+  tls : Bool
+  compress : Bool
+  /-- Requests being handled, for the graceful shutdown. -/
+  active : IO.Ref Nat
+  stop : Stop
+
+/-- Answers the requests of one connection, one after another. -/
+partial def serveConn (o : ServerOpts) (h : Req → Co Resp) (c : Conn) (peer : String) : Co Unit := do
+  let hd ← readHead c
+  match hd with
+  | none => return ()
+  | some (first, hs) =>
+    match first.splitOn " " with
+    | [m, target, ver] => do
+      let (path, query) := splitTarget (originForm target)
+      let src ← io (bodyOf c hs false)
+      let conn := (Headers.getD hs "connection" "").toLower
+      let expects := (Headers.getD hs "expect" "").toLower == "100-continue"
+      let told ← io (IO.mkRef (!expects))
+      let touched ← io (IO.mkRef false)
+      let src : Source := ⟨fun b => do
+        io (touched.set true)
+        if !(← io told.get) then
+          io (told.set true)
+          c.send "HTTP/1.1 100 Continue\r\n\r\n"
+        src.next b, src.len⟩
+      io (o.active.add 1)
+      let stopping ← io o.stop.isSet.get
+      let keep := !stopping && (if ver == "HTTP/1.0" then conn == "keep-alive" else !(("close").isInfixOf conn))
+      let r ← (h ⟨m, path, query, hs, src, peer, o.tls, none⟩).attempt
+      let r ← (match r with
+        | .ok r => pure r
+        | .error e => io (Resp.ofErr e) : Co Resp)
+      let size ← io (bodySize r.body)
+      let keep := keep && (ver != "HTTP/1.0" || size.isSome)
+      let coding := if o.compress then Headers.get? hs "accept-encoding" else none
+      let out ← (writeResp c r (m == "HEAD") keep (ver == "HTTP/1.0") coding).attempt
+      io (o.active.modify (· - 1))
+      ofRes out
+      match r.upgrade with
+      | some f => if r.status == 101 then f c else return ()
+      | none =>
+        if !keep then return ()
+        -- what the handler left of the body
+        let clean ← (if src.len == some 0 then pure true else src.discard 262144)
+        if clean && (← io told.get) then serveConn o h c peer
+    | _ => c.send "HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+
+/-- Serves a listening socket. -/
+def serve (o : ServerOpts) (lfd : Nat) (h : Req → Co Resp) : Co Unit :=
+  acceptLoop lfd o.stop (serveConn o h)
+
+/-! ## The client -/
+
+structure Reply where
+  status : Nat
+  headers : Headers
+  body : Source
+  /-- The connection may carry another request once the body is read. -/
+  keep : Bool
+
+partial def sendBody (c : Conn) (s : Source) (chunked : Bool) : Co Unit := sendStream c s chunked
+
+/-- Sends a request's head; the body follows with `sendBody`. -/
+def putReqHead (c : Conn) (method target : String) (hs : Headers) (len : Option Nat) (hasBody : Bool) : IO Unit := do
+  c.out.put s!"{method} {target} HTTP/1.1\r\n"
+  for (k, v) in hs do
+    if k != "content-length" && k != "transfer-encoding" && k != "connection" then
+      c.out.put k
+      c.out.put ": "
+      c.out.put v
+      c.out.put "\r\n"
+  if hasBody then
+    match len with
+    | some n => c.out.put s!"content-length: {n}\r\n"
+    | none => c.out.put "transfer-encoding: chunked\r\n"
+  c.out.put "\r\n"
+
+partial def readReply (c : Conn) (method : String) : Co Reply := do
+  match ← readHead c with
+  | none => raise ⟨502, "對方在回應前就關閉了連線"⟩
+  | some (first, hs) =>
+    let status := (((first.splitOn " ").getD 1 "").toNat?).getD 0
+    if status == 0 then bail ⟨502, "對方的回應格式不對"⟩
+    if status == 100 then readReply c method
+    else do
+      let none_ := method == "HEAD" || status == 204 || status == 304 || status == 101
+      let src ← io (if none_ then pure Source.empty else bodyOf c hs true)
+      let conn := (Headers.getD hs "connection" "").toLower
+      let framed := none_ || (Headers.get? hs "content-length").isSome || (Headers.get? hs "transfer-encoding").isSome
+      return ⟨status, hs, src, framed && conn != "close" && !(first.startsWith "HTTP/1.0")⟩
+
+/-- `scheme://host:port/path?query` in parts. -/
+structure Url where
+  scheme : String
+  host : String
+  port : Nat
+  /-- With the query; `/` at least. -/
+  target : String
+
+/-- `host:port` or `[v6]:port`, the port `dflt` when missing. -/
+def splitPort (s : String) (dflt : Nat) : String × Nat :=
+  if s.startsWith "[" then
+    match s.indexOf? "]" with
+    | some j => ((s.take j).drop 1, ((s.drop (j + 2)).toNat?).getD dflt)
+    | none => (s, dflt)
+  else match s.splitOn ":" with
+    | [h, p] => (h, (p.toNat?).getD dflt)
+    | _ => (s, dflt)
+
+def Url.parse? (s : String) : Option Url :=
+  match s.indexOf? "://" with
+  | none => none
+  | some i =>
+    let scheme := (s.take i).toLower
+    let rest := s.drop (i + 3)
+    let auth := rest.takeWhile (fun c => c != '/' && c != '?' && c != '#')
+    let t := (rest.drop auth.length).takeWhile (fun c => c != '#')
+    let t := if t.startsWith "/" then t else "/" ++ t
+    let hostport := match auth.lastIndexOf? "@" with
+      | some j => auth.drop (j + 1)
+      | none => auth
+    let dflt := if scheme == "https" then 443 else 80
+    let (host, port) := splitPort hostport dflt
+    if host.isEmpty then none else some ⟨scheme, host.toLower, port, t⟩
+
+def Url.hostHeader (x : Url) : String :=
+  let h := if x.host.contains ':' then "[" ++ x.host ++ "]" else x.host
+  if x.port == (if x.scheme == "https" then 443 else 80) then h else s!"{h}:{x.port}"
+
+/-- Extra CA certificates for outgoing TLS (`LEECLOUD_CA_FILE`), and whether
+certificates are checked. -/
+structure Trust where
+  ca : String
+  insecure : Bool
+
+/-- One request to an http(s) URL on a new connection. The connection
+closes when `fin` of the result runs. -/
+def fetch (t : Trust) (method url : String) (hs : Headers) (body : Option Source) : Co (Reply × Conn) := do
+  match Url.parse? url with
+  | none => raiseMsg s!"網址不對：{url}"
+  | some x => do
+    if x.scheme != "http" && x.scheme != "https" then bailMsg s!"只支援 http 和 https：{url}"
+    let c ← dialTcp x.host x.port
+    let r ← (do
+      if x.scheme == "https" then c.startTls x.host t.ca t.insecure
+      let hs := if (Headers.get? hs "host").isSome then hs else ("host", x.hostHeader) :: hs
+      io (putReqHead c method x.target (hs ++ [("connection", "close")]) ((body.getD Source.empty).len) body.isSome)
+      match body with
+      | some s => do
+        c.flush
+        sendBody c s s.len.isNone
+      | none => c.flush
+      readReply c method : Co Reply).attempt
+    match r with
+    | .ok r => return (r, c)
+    | .error e => do
+      c.close
+      raise e
+
+/-- The whole answer: status, headers, text. -/
+def fetchText (t : Trust) (method url : String) (hs : Headers) (body : Option String) : Co (Nat × Headers × String) := do
+  let src ← (match body with
+    | some s => do
+      let x ← io (textSource s)
+      pure (some x)
+    | none => pure none : Co (Option Source))
+  let (r, c) ← fetch t method url hs src
+  let s ← (r.body.text).attempt
+  c.close
+  let s ← ofRes s
+  return (r.status, r.headers, s)
+
+def fetchJson (t : Trust) (method url : String) (hs : Headers) (body : Option J) : Co (Nat × Headers × J) := do
+  let b ← (match body with
+    | some j => do
+      let s ← io j.text
+      pure (some s)
+    | none => pure none : Co (Option String))
+  let hs := if body.isSome then hs ++ [("content-type", "application/json")] else hs
+  let (st, h, s) ← fetchText t method url hs b
+  let j ← io (J.parseD s)
+  return (st, h, if j.isNull && !s.isEmpty then .str s else j)

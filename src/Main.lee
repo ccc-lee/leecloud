@@ -1,0 +1,88 @@
+/-!
+leecloud: a Cloudflare Workers platform you run yourself. Lee does the
+gateway, the static files, every binding and the schedules; the JavaScript
+of a Worker runs in Node.js processes.
+-/
+
+import Server
+import Args
+
+def version : String := "0.1.0"
+
+def devOpts : List Opt := [
+  ⟨"port", "", true, "監聽的埠（預設 8787）"⟩,
+  ⟨"bind", "", true, "監聽的位址（預設 127.0.0.1；0.0.0.0 讓區網連得到）"⟩,
+  ⟨"ip", "", true, "同 --bind"⟩,
+  ⟨"instances", "", true, "Worker 程序數"⟩,
+  ⟨"state", "", true, "資料存放的資料夾（預設 .leecloud）"⟩,
+  ⟨"d1-init", "", true, "啟動時執行 SQL 檔，例如 DB=schema.sql（可重複）"⟩,
+  ⟨"env", "", true, "wrangler 設定的環境（env.<名稱>）"⟩,
+  ⟨"d1-migrate", "", false, "啟動時套用 D1 的 migrations"⟩,
+  ⟨"no-watch", "", false, "程式碼改了不要自動重載"⟩,
+  ⟨"node", "", true, "Node.js 的指令"⟩,
+  ⟨"no-sandbox", "", false, "關掉 Node 權限模型沙箱"⟩,
+  ⟨"memory-mb", "", true, "每個 Worker 程序的 JS heap 上限（MB）"⟩,
+  ⟨"max-block-ms", "", true, "事件迴圈卡住超過幾毫秒就重開程序（0 = 不檢查）"⟩,
+  ⟨"cache-mb", "", true, "閘道快取 Worker 回應的容量（MB）"⟩]
+
+def devCfg (p : Parsed) : Co ServeCfg := do
+  let port ← p.nat "port" 8787
+  let inst ← p.nat "instances" 1
+  let mem ← p.nat? "memory-mb"
+  let block ← p.nat "max-block-ms" 30000
+  let cache ← p.nat? "cache-mb"
+  let mut init : List (String × String) := []
+  for s in p.all "d1-init" do
+    match s.indexOf? "=" with
+    | some i => init := init ++ [(s.take i, s.drop (i + 1))]
+    | none => bailMsg "--d1-init 的格式是 BINDING=FILE"
+  let app : AppEntry := { path := p.arg 0 ".", port := some port, instances := inst, env := p.get? "env", d1Init := init,
+    d1Migrate := p.has "d1-migrate", watch := !(p.has "no-watch"), sandbox := !(p.has "no-sandbox"), memoryMb := mem,
+    maxBlockMs := block, cacheMb := cache }
+  return { stateDir := p.getD "state" ".leecloud", node := p.getD "node" "node", bind := p.getD "bind" (p.getD "ip" "127.0.0.1"),
+    shutdownTimeout := 10, apps := [app] }
+
+/-- A command: its name, what follows it, what it does, options, action. -/
+structure Command where
+  name : String
+  args : String
+  about : String
+  opts : List Opt
+  act : Parsed → Co Unit
+
+def commands : List Command := [
+  ⟨"dev", "[應用資料夾]", "開發模式跑一個應用（像 wrangler dev）", devOpts, fun p => do
+    let c ← devCfg p
+    Server.run c true⟩,
+  ⟨"serve", "[leecloud.toml]", "依 leecloud.toml 同時跑多個應用（正式部署用）", [], fun p => do
+    let c ← loadServe (p.arg 0 "leecloud.toml")
+    Server.run c false⟩]
+
+def help : String :=
+  "leecloud " ++ version ++ "：自架的 Cloudflare Workers 平台（Lee + Node.js）\n\n用法：leecloud <指令> [選項]\n\n指令：\n"
+  ++ String.join (commands.map (fun c => "  " ++ c.name ++ String.replicate (14 - c.name.length) ' ' ++ c.about ++ "\n"))
+  ++ "\nleecloud <指令> --help 看每個指令的選項\n"
+
+def runMain (args : List String) : Co Unit := do
+  match args with
+  | [] => io (C.print help)
+  | "--help" :: _ => io (C.print help)
+  | "-h" :: _ => io (C.print help)
+  | "help" :: _ => io (C.print help)
+  | "--version" :: _ => io (C.print s!"leecloud {version}\n")
+  | "-V" :: _ => io (C.print s!"leecloud {version}\n")
+  | name :: rest =>
+    match commands.find? (fun c => c.name == name) with
+    | none => bailMsg s!"沒有 {name} 這個指令（leecloud --help 看所有指令）"
+    | some c =>
+      if rest.contains "--help" || rest.contains "-h" then io (C.print (usage (c.name ++ " " ++ c.args) c.about c.opts))
+      else do
+        let p ← parseArgs c.opts rest ⟨[], []⟩
+        c.act p
+
+def main (args : List String) : IO UInt32 := do
+  match ← runCo (runMain args) with
+  | .ok _ => return 0
+  | .error e =>
+    C.eprint s!"Error: {e.msg}\n"
+    return 1

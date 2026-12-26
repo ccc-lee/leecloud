@@ -1,0 +1,9 @@
+[package]
+name = "leecloud"
+version = "0.1.0"
+description = "A self-hostable Cloudflare-Workers-like platform written in Lee"
+main = "src/Main.lee"
+
+[ffi]
+build = ["native/lc.c", "-lsqlite3", "-lssl", "-lcrypto", "-lz", "-lbrotlienc"]
+run = ["native/lc.c", "-lsqlite3", "-lssl", "-lcrypto", "-lz", "-lbrotlienc"]

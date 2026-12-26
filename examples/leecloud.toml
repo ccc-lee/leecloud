@@ -1,0 +1,89 @@
+# 同時跑兩個範例應用：leecloud serve examples/leecloud.toml
+state_dir = "../.leecloud"
+
+[edge]
+port = 8700          # http://showcase.localhost:8700、http://hello.localhost:8700
+
+# 管理介面：http://127.0.0.1:8799（只聽本機）。開了 [dynamic] 又沒設 token 時，
+# token 會自動產生在 ../.leecloud/admin-token
+[admin]
+port = 8799
+
+# app-builder 產生的每個專案，在執行中新增成一個獨立的應用：http://gen-<專案id>.localhost:8700
+# 各自的 Worker 程序、沙箱與資料；app-builder 透過 grant 拿到部署用的網址與 token
+[dynamic]
+grant = ["app-builder"]
+
+# 首頁：列出所有範例應用的連結（http://portal.localhost:8700）
+[[app]]
+path = "portal"
+port = 8719
+
+[[app]]
+path = "showcase"
+port = 8710
+
+[[app]]
+path = "hello"
+
+# 網頁導航網站（只有靜態檔案）：本機 http://ccc.localhost:8700
+[[app]]
+path = "../sites/ccc"
+
+# 個人介紹頁：本機 http://webportal.localhost:8700
+[[app]]
+path = "../sites/webportal"
+
+# 從 cloudflare/test-apps 複製過來的完整應用（D1 + KV + HMAC cookie）。
+# 示範用的密鑰在 .dev.vars.example；正式使用請改成自己的 env_file
+[[app]]
+path = "../apps/myshop"
+port = 8711
+env_file = "../apps/myshop/.dev.vars.example"
+d1_init = { DB = "schema.sql" }
+
+[[app]]
+path = "../apps/friendbook"
+port = 8712
+env_file = "../apps/friendbook/.dev.vars.example"
+d1_init = { DB = "schema.sql" }
+
+# WebSocket 聊天室（Durable Object + hibernation API）
+[[app]]
+path = "chat"
+port = 8713
+instances = 2
+
+# 維基百科式的 Markdown 知識庫（D1 + Assets）
+[[app]]
+path = "../apps/markpedia"
+port = 8714
+d1_init = { DB = "schema.sql" }
+
+# Leaflet 釘選地圖（D1 + Assets）
+[[app]]
+path = "../apps/map"
+port = 8715
+d1_init = { DB = "schema.sql" }
+
+# 音樂學習：樂理、聽力訓練、跟彈、Web MIDI（D1 + Assets）
+[[app]]
+path = "../apps/music"
+port = 8716
+d1_init = { DB = "schema.sql" }
+
+# AI 網站產生器（Lovable 式：帳號 + AI 對話 + 產出靜態網站；金鑰在 .dev.vars 或使用者自填）
+[[app]]
+path = "../apps/app-builder"
+port = 8717
+d1_init = { DB = "schema.sql" }
+
+# 棋藝軒：棋類桌遊對戰平台（Durable Object + WebSocket hibernation，React 前端）
+[[app]]
+path = "../apps/boardgame"
+port = 8718
+
+# AI 角色扮演語音聊天（使用者自填各家廠商 API key，key 只存瀏覽器）
+[[app]]
+path = "../apps/roleplayer"
+port = 8720

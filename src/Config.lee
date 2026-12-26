@@ -1,0 +1,371 @@
+/-!
+The two configuration files: an app's `wrangler.jsonc` / `.json` / `.toml`
+(kept as JSON) and leecloud's own `leecloud.toml` for a whole server.
+-/
+
+import Fs
+import Json
+import Toml
+
+/-! ## Checking the shape of a table -/
+
+/-- One field: its name, its type (`s` text, `n` whole number, `f` number,
+`b` boolean, `S` list of texts, `t` table, `T` list of tables, `a` anything)
+and whether it must be there (`!` after the letter). -/
+abbrev Shape := List (String × String)
+
+def typeOk (t : String) (v : J) : Bool :=
+  match t, v with
+  | "s", .str _ => true
+  | "n", .num x => x.all Char.isDigit
+  | "f", .num _ => true
+  | "b", .bool _ => true
+  | "S", .arr xs => xs.all (fun x => (x.str?).isSome)
+  | "t", .obj _ => true
+  | "T", .arr xs => xs.all J.isObj
+  | "a", _ => true
+  | _, _ => false
+
+def typeName (t : String) : String :=
+  match t with
+  | "s" => "字串" | "n" => "不是負數的整數" | "f" => "數字" | "b" => "true 或 false"
+  | "S" => "字串的陣列" | "t" => "表格" | "T" => "表格的陣列" | _ => "值"
+
+/-- The first thing wrong with a table; `strict`: fields it doesn't know. -/
+def Shape.check (sh : Shape) (strict : Bool) (where_ : String) (j : J) : Option String :=
+  let bad := sh.findSome? (fun (k, t) =>
+    let ty := t.take 1
+    match j.at_ k with
+    | .null => if t.endsWith "!" then some s!"{where_}少了 {k}（missing field `{k}`）" else none
+    | v => if typeOk ty v then none else some s!"{where_}{k} 要是{typeName ty}（invalid type）")
+  match bad with
+  | some m => some m
+  | none =>
+    if !strict then none
+    else match j.fields.find? (fun p => !(sh.any (fun s => s.1 == p.1))) with
+      | some (k, _) => some s!"{where_}有不認得的欄位 {k}（unknown field `{k}`）"
+      | none => none
+
+/-- Checks each element of a list of tables. -/
+def Shape.checkAll (sh : Shape) (where_ : String) (xs : List J) : Option String :=
+  xs.findSome? (sh.check false where_)
+
+/-! ## wrangler -/
+
+namespace Wrangler
+
+def name? (w : J) : Option String := w.getStr? "name"
+def main? (w : J) : Option String := w.getStr? "main"
+
+/-- The elements of a list field. -/
+def list (w : J) (k : String) : List J := (w.at_ k).items
+
+def d1s (w : J) : List J := list w "d1_databases"
+def dbName (d : J) : String := (d.getStr? "database_name").getD (d.getStr "binding")
+def r2s (w : J) : List J := list w "r2_buckets"
+def bucketName (d : J) : String := (d.getStr? "bucket_name").getD (d.getStr "binding")
+def producers (w : J) : List J := list (w.at_ "queues") "producers"
+def consumers (w : J) : List J := list (w.at_ "queues") "consumers"
+def crons (w : J) : List String := (w.at_ "triggers").getStrs "crons"
+def durables (w : J) : List J := list (w.at_ "durable_objects") "bindings"
+def services (w : J) : List J := list w "services"
+def dataset (d : J) : String := (d.getStr? "dataset").getD (d.getStr "binding")
+
+/-- The host names in `routes` / `route`; those with `*` are left out. -/
+def routeHosts (w : J) : List String :=
+  let rs := list w "routes" ++ (if (w.at_ "route").isNull then [] else [w.at_ "route"])
+  rs.filterMap (fun r =>
+    let p := (r.str?).getD (r.getStr "pattern")
+    let p := match p.indexOf? "://" with
+      | some i => p.drop (i + 3)
+      | none => p
+    let h := (p.takeWhile (fun c => c != '/')).toLower
+    if h.isEmpty || h.contains '*' then none else some h)
+
+/-- Fields that `env.<name>` does not inherit from the top (as wrangler). -/
+def notInherited : List String := ["vars", "d1_databases", "kv_namespaces", "r2_buckets", "durable_objects",
+  "queues", "services", "vectorize", "ai", "images", "send_email", "ratelimits"]
+
+/-- Fields leecloud reads past, and why. -/
+def unsupported : List (String × String) := [
+  ("compatibility_flags", "會被忽略；Node.js 相容（nodejs_compat）一律開著"),
+  ("tail_consumers", "不支援 Tail Workers；請用 leecloud tail 或管理埠的 /apps/<應用>/tail"),
+  ("unsafe", "不支援 unsafe 綁定"),
+  ("containers", "不支援 Containers"),
+  ("browser", "不支援 Browser Rendering"),
+  ("dispatch_namespaces", "不支援 Workers for Platforms"),
+  ("mtls_certificates", "不支援 mTLS 憑證綁定"),
+  ("secrets_store_secrets", "不支援 Secrets Store；請用 .dev.vars 或 env_file"),
+  ("pipelines", "不支援 Pipelines"),
+  ("vpc_services", "不支援 VPC services"),
+  ("placement", "單機，Smart Placement 沒有意義"),
+  ("limits", "會被忽略；請用 leecloud.toml 的 max_block_ms、memory_mb")]
+
+def unsupportedIn (w : J) : List (String × String) := unsupported.filter (fun p => !(w.at_ p.1).isNull)
+
+/-- What the typed fields must look like. -/
+def problem (w : J) : Option String :=
+  let top : Shape := [("name", "s"), ("main", "s"), ("compatibility_date", "s"), ("vars", "t"),
+    ("d1_databases", "T"), ("kv_namespaces", "T"), ("r2_buckets", "T"), ("assets", "t"), ("queues", "t"),
+    ("triggers", "t"), ("durable_objects", "t"), ("vectorize", "T"), ("ai", "t"), ("images", "t"),
+    ("send_email", "T"), ("ratelimits", "T"), ("services", "T"), ("migrations", "T"), ("rules", "T"),
+    ("workflows", "T"), ("hyperdrive", "T"), ("analytics_engine_datasets", "T"), ("routes", "a"), ("route", "a")]
+  let each := fun (xs : List J) (k : String) (sh : Shape) => sh.checkAll (k ++ "：") xs
+  let q := w.at_ "queues"
+  [top.check false "" w,
+   each (d1s w) "d1_databases" [("binding", "s!"), ("database_name", "s"), ("migrations_dir", "s")],
+   each (list w "kv_namespaces") "kv_namespaces" [("binding", "s!")],
+   each (r2s w) "r2_buckets" [("binding", "s!"), ("bucket_name", "s"), ("event_notifications", "T")],
+   each [w.at_ "assets"] "assets" [("directory", "s"), ("binding", "s"), ("not_found_handling", "s")],
+   each [q] "queues" [("producers", "T"), ("consumers", "T")],
+   each (list q "producers") "queues.producers" [("binding", "s!"), ("queue", "s!")],
+   each (list q "consumers") "queues.consumers" [("queue", "s!"), ("type", "s"), ("max_batch_size", "n"),
+     ("max_batch_timeout", "f"), ("max_retries", "n"), ("dead_letter_queue", "s"), ("retry_delay", "n")],
+   each [w.at_ "triggers"] "triggers" [("crons", "S")],
+   each (durables w) "durable_objects.bindings" [("name", "s!"), ("class_name", "s!")],
+   each (list w "vectorize") "vectorize" [("binding", "s!"), ("index_name", "s!"), ("metric", "s")],
+   each (list w "send_email") "send_email" [("name", "s!")],
+   each (list w "ratelimits") "ratelimits" [("name", "s!"), ("simple", "t!")],
+   each (services w) "services" [("binding", "s!"), ("service", "s!"), ("entrypoint", "s")],
+   each (list w "workflows") "workflows" [("name", "s!"), ("binding", "s!"), ("class_name", "s!")],
+   each (list w "hyperdrive") "hyperdrive" [("binding", "s!"), ("localConnectionString", "s")],
+   each (list w "analytics_engine_datasets") "analytics_engine_datasets" [("binding", "s!"), ("dataset", "s")],
+   (if (w.at_ "ai").isNull then none else each [w.at_ "ai"] "ai" [("binding", "s!")]),
+   (if (w.at_ "images").isNull then none else each [w.at_ "images"] "images" [("binding", "s!")])].findSome? id
+
+/-- Reads the file as it is; which one is in the folder. -/
+def readRaw (dir : String) : Co J := do
+  for n in ["wrangler.jsonc", "wrangler.json"] do
+    let p := Path'.join dir n
+    if (← io (Fs.exists_ p)) then
+      let j ← scoped (fun b => do
+        needOk s!"讀不到 {p}" (C.readFile p (u b.h))
+        (tryIO (J.parseBuf b true)).context s!"{p} 格式不對")
+      return j
+  let p := Path'.join dir "wrangler.toml"
+  if (← io (Fs.exists_ p)) then
+    let t ← Fs.read p
+    let j ← ofExcept s!"{p} 格式不對" (Toml.parse t)
+    return j
+  raiseMsg s!"{dir} 裡找不到 wrangler.jsonc / wrangler.json / wrangler.toml"
+
+/-- The settings with `env.<name>` applied, not checked yet. -/
+def loadRaw (dir : String) (env : Option String) : Co J := do
+  let raw ← readRaw dir
+  let base := raw.del "env"
+  match env with
+  | none => return base
+  | some e => do
+    let over := (raw.at_ "env").at_ e
+    if !over.isObj then bailMsg s!"{dir}：wrangler 設定裡沒有 env.{e}"
+    let kept := notInherited.foldl J.del base
+    let all := over.fields.foldl (fun (acc : J) p => acc.set p.1 p.2) kept
+    return match over.has "name", base.getStr? "name" with
+      | false, some n => all.set "name" (.str (n ++ "-" ++ e))
+      | _, _ => all
+
+def load (dir : String) (env : Option String) : Co J := do
+  let w ← loadRaw dir env
+  match problem w with
+  | some m => bailMsg s!"{dir} 的 wrangler 設定有欄位格式不對: {m}"
+  | none => pure ()
+  return w
+
+end Wrangler
+
+/-! ## Variables from files -/
+
+/-- `KEY=VALUE` lines: `#` comments, `export`, quotes. -/
+def parseEnv (text : String) : List (String × String) :=
+  (text.splitOn "\n").filterMap (fun l =>
+    let l := l.trim
+    if l.isEmpty || l.startsWith "#" then none
+    else
+      let l := if l.startsWith "export " then l.drop 7 else l
+      match l.indexOf? "=" with
+      | none => none
+      | some i =>
+        let v := (l.drop (i + 1)).trim
+        let quoted := v.length ≥ 2 && ((v.startsWith "\"" && v.endsWith "\"") || (v.startsWith "'" && v.endsWith "'"))
+        some ((l.take i).trim, if quoted then ((v.drop 1).dropRight 1).replace "\\n" "\n" else v))
+
+def firstEnvFile (dir : String) : List String → IO (List (String × String))
+  | [] => pure []
+  | n :: ns => do
+    match ← Fs.read? (Path'.join dir n) with
+    | some t => return parseEnv t
+    | none => firstEnvFile dir ns
+
+/-- `.dev.vars` (or `.dev.vars.<env>`, `.env`): the first that is there. -/
+def loadDevVars (dir : String) (env : Option String) : IO (List (String × String)) :=
+  let of := fun (p : String) => match env with
+    | some e => [p ++ "." ++ e]
+    | none => []
+  firstEnvFile dir (of ".dev.vars" ++ [".dev.vars"] ++ of ".env" ++ [".env"])
+
+/-! ## leecloud.toml -/
+
+structure AppEntry where
+  path : String
+  name : Option String := none
+  port : Option Nat := none
+  hosts : List String := []
+  instances : Nat := 1
+  /-- More secrets (KEY=VALUE), over `.dev.vars`. -/
+  envFile : Option String := none
+  env : Option String := none
+  d1Migrate : Bool := false
+  /-- SQL files run at the start, per D1 binding. -/
+  d1Init : List (String × String) := []
+  watch : Bool := false
+  sandbox : Bool := true
+  allowRead : List String := []
+  allowWrite : List String := []
+  memoryMb : Option Nat := none
+  maxBlockMs : Nat := 30000
+  cacheMb : Option Nat := none
+  doIdleMs : Nat := 60000
+  idleTimeout : Option Nat := none
+  logFiles : Bool := true
+  logMaxMb : Nat := 64
+  /-- `[install]`: rights come from grants.json. -/
+  installed : Bool := false
+  /-- Someone else's code (`[install]`, `[dynamic]`). -/
+  untrusted : Bool := false
+  isolate : Bool := false
+  allowConnect : List String := []
+
+instance : Inhabited AppEntry := ⟨{ path := "." }⟩
+
+structure AdminCfg where
+  port : Nat := 8799
+  bind : String := "127.0.0.1"
+  token : Option String := none
+  host : Option String := none
+
+instance : Inhabited AdminCfg := ⟨{}⟩
+
+/-- The limits of apps added while running. -/
+structure Limits where
+  instances : Nat
+  memoryMb : Nat
+  maxBlockMs : Nat
+  idleTimeout : Option Nat
+
+structure DynamicCfg where
+  pre : String
+  token : Option String
+  grant : List String
+  maxApps : Nat
+  limits : Limits
+
+structure InstallCfg where
+  token : Option String
+  grant : List String
+  services : List String
+  maxApps : Nat
+  limits : Limits
+
+structure DomainCfg where
+  base : String
+  root : Option String
+
+structure ServeCfg where
+  stateDir : String := ".leecloud"
+  node : String := "node"
+  bind : String := "0.0.0.0"
+  edge : Option Nat := none
+  admin : Option AdminCfg := none
+  dynamic : Option DynamicCfg := none
+  install : Option InstallCfg := none
+  domain : Option DomainCfg := none
+  trusted : List String := ["127.0.0.1", "::1"]
+  compression : Bool := true
+  shutdownTimeout : Nat := 30
+  idleTimeout : Option Nat := none
+  apps : List AppEntry := []
+  /-- The tables other modules read themselves; `null` when missing. -/
+  aiGateway : J := .null
+  s3 : J := .null
+  tls : J := .null
+  replicate : J := .null
+  email : J := .null
+  ai : J := .null
+  isolation : J := .null
+  natives : List J := []
+
+instance : Inhabited ServeCfg := ⟨{}⟩
+
+def appShape : Shape := [("path", "s!"), ("name", "s"), ("port", "n"), ("hosts", "S"), ("instances", "n"),
+  ("env_file", "s"), ("env", "s"), ("d1_migrate", "b"), ("d1_init", "t"), ("watch", "b"), ("sandbox", "b"),
+  ("allow_read", "S"), ("allow_write", "S"), ("memory_mb", "n"), ("max_block_ms", "n"), ("cache_mb", "n"),
+  ("do_idle_ms", "n"), ("idle_timeout_secs", "n"), ("log_files", "b"), ("log_max_mb", "n"), ("isolate", "b"),
+  ("allow_connect", "S")]
+
+def appOf (base : String) (j : J) : AppEntry :=
+  let rel := Path'.join base
+  { path := rel (j.getStr "path"), name := j.getStr? "name", port := j.getNat? "port",
+    hosts := j.getStrs "hosts", instances := j.getNat "instances" 1,
+    envFile := (j.getStr? "env_file").map rel, env := j.getStr? "env",
+    d1Migrate := j.getBool "d1_migrate" false,
+    d1Init := (j.at_ "d1_init").fields.map (fun p => (p.1, (p.2.str?).getD "")),
+    watch := j.getBool "watch" false, sandbox := j.getBool "sandbox" true,
+    allowRead := (j.getStrs "allow_read").map rel, allowWrite := (j.getStrs "allow_write").map rel,
+    memoryMb := j.getNat? "memory_mb", maxBlockMs := j.getNat "max_block_ms" 30000,
+    cacheMb := j.getNat? "cache_mb", doIdleMs := j.getNat "do_idle_ms" 60000,
+    idleTimeout := j.getNat? "idle_timeout_secs", logFiles := j.getBool "log_files" true,
+    logMaxMb := j.getNat "log_max_mb" 64, isolate := j.getBool "isolate" false,
+    allowConnect := j.getStrs "allow_connect" }
+
+def limitsOf (j : J) (mb block : Nat) : Limits :=
+  ⟨j.getNat "instances" 1, j.getNat "memory_mb" mb, j.getNat "max_block_ms" block, j.getNat? "idle_timeout_secs"⟩
+
+def ifTable {α : Type} (j : J) (k : String) (f : J → α) : Option α :=
+  if (j.at_ k).isNull then none else some (f (j.at_ k))
+
+def serveOf (base : String) (j : J) : ServeCfg :=
+  { stateDir := Path'.join base ((j.getStr? "state_dir").getD ".leecloud"),
+    node := (j.getStr? "node").getD "node", bind := (j.getStr? "bind").getD "0.0.0.0",
+    edge := ifTable j "edge" (fun e => e.getNat "port" 0),
+    admin := ifTable j "admin" (fun a =>
+      { port := a.getNat "port" 8799, bind := (a.getStr? "bind").getD "127.0.0.1", token := a.getStr? "token",
+        host := a.getStr? "host" }),
+    dynamic := ifTable j "dynamic" (fun d =>
+      ⟨(d.getStr? "prefix").getD "gen-", d.getStr? "token", d.getStrs "grant", d.getNat "max_apps" 100,
+        limitsOf d 128 5000⟩),
+    install := ifTable j "install" (fun d =>
+      ⟨d.getStr? "token", d.getStrs "grant", d.getStrs "services", d.getNat "max_apps" 200, limitsOf d 256 30000⟩),
+    domain := ifTable j "domain" (fun d => ⟨d.getStr "base", d.getStr? "root"⟩),
+    trusted := if j.has "trusted_proxies" then j.getStrs "trusted_proxies" else ["127.0.0.1", "::1"],
+    compression := j.getBool "compression" true, shutdownTimeout := j.getNat "shutdown_timeout" 30,
+    idleTimeout := j.getNat? "idle_timeout_secs", apps := (j.at_ "app").items.map (appOf base),
+    aiGateway := j.at_ "ai_gateway", s3 := j.at_ "s3", tls := j.at_ "tls", replicate := j.at_ "replicate",
+    email := j.at_ "email", ai := j.at_ "ai", isolation := j.at_ "isolation",
+    natives := (j.at_ "native").items.map (fun n => match n.getStr? "cwd" with
+      | some c => n.set "cwd" (.str (Path'.join base c))
+      | none => n) }
+
+def serveProblem (j : J) : Option String :=
+  let top : Shape := [("state_dir", "s"), ("node", "s"), ("bind", "s"), ("edge", "t"), ("ai_gateway", "t"), ("s3", "t"),
+    ("admin", "t"), ("tls", "t"), ("replicate", "t"), ("dynamic", "t"), ("install", "t"), ("email", "t"), ("ai", "t"),
+    ("isolation", "t"), ("domain", "t"), ("trusted_proxies", "S"), ("compression", "b"), ("shutdown_timeout", "n"),
+    ("idle_timeout_secs", "n"), ("app", "T"), ("native", "T")]
+  let lim : Shape := [("instances", "n"), ("memory_mb", "n"), ("max_block_ms", "n"), ("idle_timeout_secs", "n")]
+  let tab := fun (k : String) (sh : Shape) => if (j.at_ k).isNull then none else sh.check true s!"[{k}] " (j.at_ k)
+  [top.check true "" j,
+   tab "edge" [("port", "n!")],
+   tab "admin" [("port", "n"), ("bind", "s"), ("token", "s"), ("host", "s")],
+   tab "dynamic" ([("prefix", "s"), ("token", "s"), ("grant", "S"), ("max_apps", "n")] ++ lim),
+   tab "install" ([("token", "s"), ("grant", "S"), ("services", "S"), ("max_apps", "n")] ++ lim),
+   tab "domain" [("base", "s!"), ("root", "s")],
+   tab "s3" [("port", "n!"), ("access_key_id", "s!"), ("secret_access_key", "s!")],
+   tab "tls" [("port", "n"), ("cert", "s"), ("key", "s"), ("acme", "t"), ("redirect_http", "b")],
+   (j.at_ "app").items.findSome? (appShape.check true "[[app]] ")].findSome? id
+
+def loadServe (path : String) : Co ServeCfg := do
+  let t ← Fs.read path
+  match Toml.parse t with
+  | .error e => raiseMsg s!"{path} 格式不對: {e}"
+  | .ok j => match serveProblem j with
+    | some m => raiseMsg s!"{path} 格式不對: {m}"
+    | none => return serveOf (Path'.parent path) j

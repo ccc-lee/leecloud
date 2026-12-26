@@ -1,0 +1,101 @@
+/-!
+What runs beside the requests of an app's current version: schedules, queue
+consumers, alarms, the clearing of old keys, and in development the watch
+over its files. A new version ends the old one's work and starts its own.
+-/
+
+import Queues
+
+namespace Background
+
+/-- A Cron Trigger (UTC): `scheduled()` is called when it is time. -/
+partial def cronFrom (a : App) (expr : String) (c : Cron) (stop : Stop) (after : Nat) : Co Unit := do
+  match c.next after with
+  | none => return ()
+  | some at_ => do
+    let now ← io nowMs
+    let stopped ← stop.sleep (at_ - now)
+    if stopped then return ()
+    match ← (invoke a "scheduled" (.obj [("cron", .str expr), ("scheduledTime", J.nat at_)])).attempt with
+    | .ok _ => pure ()
+    | .error e => io (logError s!"[{a.name}] 排程 {expr} 執行失敗：{e.msg}")
+    let now ← io nowMs
+    cronFrom a expr c stop (Nat.max at_ (now - now % 60000))
+
+def cronLoop (a : App) (expr : String) (stop : Stop) : Co Unit := do
+  match Cron.parse expr with
+  | .error e => io (logError s!"[{a.name}] cron 格式不對 {expr}：{e}")
+  | .ok c => do
+    io (logInfo s!"[{a.name}] 排程 {expr}")
+    let now ← io nowMs
+    cronFrom a expr c stop now
+
+/-- An alarm that is due; one that fails is tried again in 10 seconds. -/
+def fireAlarm (a : App) (ns id : String) : Co Unit := do
+  match ← (invokeOn a (some (App.affinity id)) "alarm" (.obj []) [("x-leecloud-do-ns", ns), ("x-leecloud-do-id", id)]).attempt with
+  | .ok _ => return ()
+  | .error e => do
+    io (logError s!"[{a.name}] {ns} 的 alarm() 失敗：{e.msg}")
+    let now ← io nowMs
+    let _ ← Durable.op a.durable ns id (.obj [("op", .str "setAlarm"), ("at", J.nat (now + 10000))])
+    return ()
+
+partial def alarmLoop (a : App) (stop : Stop) : Co Unit := do
+  let stopped ← stop.sleep 200
+  if stopped then return ()
+  let now ← io nowMs
+  match ← (Durable.takeDue a.durable now).attempt with
+  | .ok due => do
+    for (ns, id) in due do
+      spawn (fireAlarm a ns id)
+  | .error e => io (logError s!"[{a.name}] 讀不到鬧鐘：{e.msg}")
+  alarmLoop a stop
+
+partial def purgeLoop (a : App) (stop : Stop) : Co Unit := do
+  let _ ← (Kv.purgeExpired a.kv).attempt
+  let stopped ← stop.sleep 300000
+  if stopped then return ()
+  purgeLoop a stop
+
+def unwatched : List String := ["node_modules", ".git", ".wrangler", ".leecloud"]
+
+/-- Something that changes when a file below `dir` does. -/
+def fingerprint (dir : String) : IO Nat := do
+  let fs ← Fs.walk dir "" (fun n => unwatched.contains n)
+  let mut sum := fs.length
+  for f in fs do
+    let _ ← C.stat (dir ++ "/" ++ f)
+    let t ← C.statMtime
+    sum := sum + t.val
+  return sum
+
+partial def watchLoop (a : App) (p : Pool) (root : String) (last : Nat) (stop : Stop) : Co Unit := do
+  let stopped ← stop.sleep 1000
+  if stopped then return ()
+  let now ← io (fingerprint root)
+  if now != last then p.restart
+  watchLoop a p root now stop
+
+/-- Starts the work of the slot's current version, and ends the old one's. -/
+def restart (s : Slot) (q : Queues) : Co Unit := do
+  let a ← io s.get
+  let old ← io s.background.get
+  let stop ← io Stop.new
+  io (s.background.set stop)
+  old.set
+  for c in Wrangler.crons a.cfg do
+    spawn (cronLoop a c stop)
+  for c in Wrangler.consumers a.cfg do
+    if c.getStr "type" != "http_pull" then spawn (q.consume a c stop)
+  if !(Wrangler.durables a.cfg).isEmpty then spawn (alarmLoop a stop)
+  spawn (purgeLoop a stop)
+  match a.pool, Wrangler.main? a.cfg with
+  | some p, some m => do
+    let src ← io (Fs.realD s.entry.path)
+    if s.entry.watch && Path'.within src a.dir then
+      let root := Path'.parent (Path'.join a.dir m)
+      let f ← io (fingerprint root)
+      spawn (watchLoop a p root f stop)
+  | _, _ => pure ()
+
+end Background

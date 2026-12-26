@@ -1,0 +1,196 @@
+/-!
+D1: one SQLite file per database. A result goes out as column names and rows
+of values (the runtime makes the objects), written straight into the buffer.
+-/
+
+import Db
+import Observe
+
+namespace D1
+
+def openDb (path : String) : Co Db := do
+  let d ← Db.openFile path
+  let _ ← d.script "PRAGMA foreign_keys = ON;"
+  return d
+
+/-- A JSON parameter as a value to bind; `{"$blob": base64}` is bytes. -/
+def param (j : J) : Co P := do
+  match j with
+  | .null => return .null
+  | .bool b => return .nat (if b then 1 else 0)
+  | .num t => return .num t
+  | .str s => return .text s
+  | _ => match j.getStr? "$blob" with
+    | some s => io (do
+      let src ← Buf.ofString s
+      let out ← Buf.new
+      let _ ← C.b64Dec (u out.h) (u src.h) (u 0) (u nowhere)
+      src.free
+      return .blob out)
+    | none => do
+      let t ← io j.text
+      raiseMsg s!"D1_TYPE_ERROR: Type '{t}' not supported"
+
+def params : List J → Co (List P)
+  | [] => pure []
+  | j :: js => do
+    let p ← param j
+    let ps ← params js
+    return p :: ps
+
+def freeBlobs : List P → IO Unit
+  | [] => pure ()
+  | .blob b :: ps => do
+    b.free
+    freeBlobs ps
+  | _ :: ps => freeBlobs ps
+
+partial def putCols (st : UInt64) (out : Buf) (i n : Nat) : IO Unit := do
+  if i < n then
+    if i > 0 then out.put ","
+    C.stJson st (u i) (u out.h)
+    putCols st out (i + 1) n
+
+def putNames (st : UInt64) (out : Buf) (n : Nat) : IO Unit := do
+  for i in List.range n do
+    if i > 0 then out.put ","
+    let s ← C.stName st (u i)
+    C.bufPutJson (u out.h) s
+
+/-- The rows from here on; how many, or `none` on an error. -/
+partial def putRows (st : UInt64) (out : Buf) (cols n : Nat) : IO (Option Nat) := do
+  let r ← C.stStep st
+  if r.val == 1 then
+    out.put (if n > 0 then ",[" else "[")
+    putCols st out 0 cols
+    out.put "]"
+    putRows st out cols (n + 1)
+  else return if r.val == 0 then some n else none
+
+/-- Runs one statement and appends its result as JSON. -/
+def queryTo (d : Db) (sql : String) (ps : List P) (out : Buf) : IO (Res Unit) := do
+  let t0 ← monoUs
+  let st ← C.dbStmt (u d.h) sql
+  if st.val == 0 then
+    let m ← C.err
+    return .error (fail m)
+  let want ← C.stParams st
+  if want.val != ps.length then
+    C.stDone (u d.h) st
+    return .error (fail s!"Wrong number of parameter bindings. SQL statement needs {want.val}, got {ps.length}")
+  Db.bindAll st 1 ps
+  let ro ← C.stReadonly st
+  let cols ← C.stCols st
+  out.put "{\"columns\":["
+  putNames st out cols.val
+  out.put "],\"rows\":["
+  match ← putRows st out cols.val 0 with
+  | none => do
+    let m ← C.err
+    C.stDone (u d.h) st
+    return .error (fail m)
+  | some n => do
+    C.stDone (u d.h) st
+    let ch ← (if ro.val != 0 then pure 0 else d.changes)
+    let rowid ← C.dbRowid (u d.h)
+    let t1 ← monoUs
+    out.put s!"],\"meta\":\{\"duration\":{usToMs (t1 - t0)},\"changes\":{ch},\"last_row_id\":{rowid},\"changed_db\":{decide (ch > 0)},\"rows_read\":{n},\"rows_written\":{ch},\"served_by\":\"leecloud\"}}"
+    return .ok ()
+
+def query (d : Db) (sql : String) (args : List J) (out : Buf) : Co Unit := do
+  let ps ← params args
+  let r ← io (queryTo d sql ps out)
+  io (freeBlobs ps)
+  ofRes r
+
+def batchFrom (d : Db) (out : Buf) (first : Bool) : List J → Co Unit
+  | [] => pure ()
+  | s :: rest => do
+    if !first then io (out.put ",")
+    query d (s.getStr "sql") (s.at_ "params").items out
+    batchFrom d out false rest
+
+/-- All statements in one transaction: one that fails undoes them all. -/
+def batch (d : Db) (stmts : List J) (out : Buf) : Co Unit := do
+  io (out.put "[")
+  d.tx (batchFrom d out true stmts)
+  io (out.put "]")
+
+/-- Several statements from a text (a schema, a migration): how many ran. -/
+def exec (d : Db) (sql : String) (out : Buf) : Co Unit := do
+  let t0 ← io monoUs
+  let n ← d.script sql
+  let t1 ← io monoUs
+  io (out.put s!"\{\"count\":{n},\"duration\":{usToMs (t1 - t0)}}")
+
+/-! ## Migrations -/
+
+/-- The `.sql` files of a folder in order, and whether each was applied. The
+table is wrangler's: `d1_migrations`. -/
+def migrations (d : Db) (dir : String) : Co (List (String × Bool)) := do
+  let _ ← d.script "CREATE TABLE IF NOT EXISTS d1_migrations (
+           id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT UNIQUE,
+           applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL);"
+  let done ← d.rows "SELECT name FROM d1_migrations" [] (colStr 0)
+  let ns ← io (Fs.names dir)
+  return (ns.filter (fun n => n.endsWith ".sql" && !(n.startsWith "."))).map (fun n => (n, done.contains n))
+
+def migrateFrom (d : Db) (dir : String) : List String → Co Unit
+  | [] => pure ()
+  | n :: ns => do
+    let sql ← Fs.read (Path'.join dir n)
+    d.tx (do
+      let _ ← (d.script sql).context s!"migration {n} 失敗"
+      let _ ← d.run "INSERT INTO d1_migrations (name) VALUES (?)" [.text n]
+      return ())
+    migrateFrom d dir ns
+
+/-- Applies what is missing, a transaction per file; the names applied. -/
+def migrate (d : Db) (dir : String) : Co (List String) := do
+  let all ← migrations d dir
+  let todo := all.filterMap (fun p => if p.2 then none else some p.1)
+  migrateFrom d dir todo
+  return todo
+
+/-- The folder of a database's migrations. -/
+def migrationsDir (appDir : String) (db : J) : String :=
+  Path'.join appDir ((db.getStr? "migrations_dir").getD "migrations")
+
+/-! ## Export -/
+
+partial def putLits (st : UInt64) (out : Buf) (i n : Nat) : IO Unit := do
+  if i < n then
+    if i > 0 then out.put ","
+    C.stSql st (u i) (u out.h)
+    putLits st out (i + 1) n
+
+def quoteId (s : String) : String := "\"" ++ s.replace "\"" "\"\"" ++ "\""
+
+/-- The database as SQL: tables, rows, then indexes, triggers and views. -/
+def dump (d : Db) (schema data : Bool) (out : Buf) : Co Unit := do
+  io (out.put "PRAGMA defer_foreign_keys=TRUE;\n")
+  let objs ← d.rows "SELECT type, name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' AND name != '_cf_KV' ORDER BY type = 'table' DESC, rowid" []
+    (fun st => do
+      let k ← colStr 0 st
+      let n ← colStr 1 st
+      let s ← colStr? 2 st
+      return (k, n, s))
+  for (k, n, s) in objs do
+    if k == "table" then
+      match s with
+      | some s => if schema then io (out.put (s ++ ";\n"))
+      | none => pure ()
+      if data then
+        let _ ← d.rows s!"SELECT * FROM {quoteId n}" [] (fun st => do
+          let c ← C.stCols st
+          out.put s!"INSERT INTO {quoteId n} VALUES("
+          putLits st out 0 c.val
+          out.put ");\n")
+        pure ()
+  if schema then
+    for (k, _, s) in objs do
+      match s with
+      | some s => if k != "table" then io (out.put (s ++ ";\n"))
+      | none => pure ()
+
+end D1
