@@ -1,0 +1,82 @@
+# docker compose 用的設定：examples/ 與 apps/ 掛在 /srv（唯讀），資料存在 /data（volume）
+state_dir = "/data"
+
+[edge]
+port = 8700          # http://showcase.localhost:8700、http://hello.localhost:8700
+
+# 管理介面：http://127.0.0.1:8799（docker-compose 只對本機開放）；
+# token：docker compose exec leecloud cat /data/admin-token
+[admin]
+port = 8799
+bind = "0.0.0.0"
+
+# app-builder 產生的每個專案，在執行中新增成一個獨立的應用：http://gen-<專案id>.localhost:8700
+# 各自的 Worker 程序、沙箱與資料；app-builder 透過 grant 拿到部署用的網址與 token
+[dynamic]
+grant = ["app-builder"]
+
+# 首頁：列出所有範例應用的連結（http://portal.localhost:8700）
+[[app]]
+path = "/srv/examples/portal"
+port = 8719
+
+[[app]]
+path = "/srv/examples/showcase"
+port = 8710
+
+[[app]]
+path = "/srv/examples/hello"
+
+# 完整的應用（D1 + KV + HMAC cookie）。
+# 示範用的密鑰在 .dev.vars.example；正式使用請改成自己的 env_file
+[[app]]
+path = "/srv/apps/myshop"
+port = 8711
+env_file = "/srv/apps/myshop/.dev.vars.example"
+d1_init = { DB = "schema.sql" }
+
+[[app]]
+path = "/srv/apps/friendbook"
+port = 8712
+env_file = "/srv/apps/friendbook/.dev.vars.example"
+d1_init = { DB = "schema.sql" }
+
+# WebSocket 聊天室（Durable Object + hibernation API）
+[[app]]
+path = "/srv/examples/chat"
+port = 8713
+instances = 2
+
+# 維基百科式的 Markdown 知識庫（D1 + Assets）
+[[app]]
+path = "/srv/apps/markpedia"
+port = 8714
+d1_init = { DB = "schema.sql" }
+
+# Leaflet 釘選地圖（D1 + Assets）
+[[app]]
+path = "/srv/apps/map"
+port = 8715
+d1_init = { DB = "schema.sql" }
+
+# 音樂學習：樂理、聽力訓練、跟彈、Web MIDI（D1 + Assets）
+[[app]]
+path = "/srv/apps/music"
+port = 8716
+d1_init = { DB = "schema.sql" }
+
+# AI 網站產生器（Lovable 式：帳號 + AI 對話 + 產出靜態網站；金鑰在 .dev.vars 或使用者自填）
+[[app]]
+path = "/srv/apps/app-builder"
+port = 8717
+d1_init = { DB = "schema.sql" }
+
+# 棋藝軒：棋類桌遊對戰平台（Durable Object + WebSocket hibernation，React 前端）
+[[app]]
+path = "/srv/apps/boardgame"
+port = 8718
+
+# AI 角色扮演語音聊天（使用者自填各家廠商 API key，key 只存瀏覽器）
+[[app]]
+path = "/srv/apps/roleplayer"
+port = 8720

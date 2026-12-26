@@ -2,7 +2,7 @@
 
 自架的 Cloudflare Workers 平台，用 [Lee](https://github.com/ccc-lee/lee) 語言寫成。拿現成的 wrangler 專案（`wrangler.jsonc` 或 `wrangler.toml`、JavaScript 或 TypeScript、靜態檔案），不改程式碼就能在自己的機器上跑。
 
-仿照 [rucloud](https://github.com/ccc-claude-opus/rucloud)（Rust 版），功能逐版補齊，進度見 [doc/roadmap.md](doc/roadmap.md)。
+仿照 [rucloud](https://github.com/ccc-claude-opus/rucloud)（Rust 版），進度見 [doc/roadmap.md](doc/roadmap.md)。
 
 ## 開始
 
@@ -11,7 +11,7 @@
 ```bash
 sudo apt install build-essential libsqlite3-dev libssl-dev zlib1g-dev libbrotli-dev \
   libpng-dev libjpeg-dev libwebp-dev libgif-dev
-cargo install lee
+cargo install lee                               # 或下載編譯好的，見 Lee 的說明
 ./build.sh                                      # 產生 build/leecloud
 ```
 
@@ -22,6 +22,15 @@ build/leecloud serve examples/leecloud.toml     # 同時跑所有範例應用，
 build/leecloud deploy ./my-app                  # 不停機部署到執行中的 leecloud
 build/leecloud --help                           # 所有指令
 ```
+
+也可以用 Docker 跑所有範例應用，或在 Debian / Ubuntu 主機上裝成 systemd 服務：
+
+```bash
+docker compose up --build                       # 首頁 http://portal.localhost:8700
+sudo bash install.sh                            # 編譯、安裝、建立服務；再跑一次就是升級
+```
+
+說明：[綁定對照與差異](doc/bindings.md)、[部署](doc/deploy.md)、[搬去或搬離 Cloudflare](doc/cloudflare.md)、[native 程式](doc/native.md)。
 
 ## 支援的功能
 
@@ -89,7 +98,12 @@ leecloud ai-gateway --port 8790
 curl http://localhost:8790/default/openai/v1/chat/completions -H "authorization: Bearer $KEY" -H "cf-aig-cache-ttl: 60" -d '…'
 ```
 
-作業系統層級的隔離（`[isolation] mode = "on"`，用 bubblewrap）已經寫好，但還沒有實際測試過，所以預設不開。
+## 還沒確認的部分
+
+* 作業系統層級的隔離（`[isolation] mode = "on"`，用 bubblewrap）已經寫好，但還沒有實際跑過，所以預設不開。
+* 自動憑證只對著 `tests/e2e/acme-server.mjs` 測過，還沒有向真正的 Let's Encrypt 申請過。
+* `install.sh` 在 Ubuntu 24.04 的容器裡測過編譯、安裝、設定與執行；容器裡沒有 systemd，所以啟動服務的那一步還沒測過。arm64 也還沒測過。
+* HTTPS 只有 HTTP/1.1，沒有 HTTP/2 與 HTTP/3；圖片沒有 AVIF。
 
 ## 哪些不是 Lee
 

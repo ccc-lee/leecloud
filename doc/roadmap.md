@@ -14,7 +14,7 @@ leecloud 仿照 [rucloud](https://github.com/ccc-claude-opus/rucloud)（Rust）�
 | 0.2 | S3 相容 API、HTTPS（自備憑證）與轉址、管理 API 走 HTTPS、Images | platform、edge、managed、compat、storage | ✓ |
 | 0.3 | ACME 自動憑證（TLS-ALPN-01、DNS-01 萬用字元、on-demand）、持續複寫與還原 | acme、replicate | ✓ |
 | 0.4 | AI Gateway、native 程式、作業系統層級的隔離（bubblewrap、cgroup、出口代理） | ai、native、sandbox、isolation | AI Gateway、native ✓；隔離 ○（寫好了，還沒在有 bubblewrap 的機器上跑過 isolation 測試，預設不開） |
-| 0.5 | 使用說明（綁定、部署、和 Cloudflare 的差異）、Docker、安裝腳本 | 全部 | ○ |
+| 0.5 | 使用說明（綁定、部署、和 Cloudflare 的差異）、Docker、安裝腳本 | 全部 | ✓（安裝腳本的 systemd 步驟還沒實測） |
 
 ## 功能對照
 

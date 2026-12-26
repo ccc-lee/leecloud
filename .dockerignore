@@ -1,0 +1,6 @@
+.git
+build
+.leecloud
+**/node_modules
+**/.dev.vars
+**/.env

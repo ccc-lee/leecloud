@@ -11,7 +11,7 @@ import Remote
 import Init
 import Check
 
-def version : String := "0.4.0"
+def version : String := "0.5.0"
 
 def devOpts : List Opt := [
   ⟨"port", "", true, "監聽的埠（預設 8787）"⟩,
