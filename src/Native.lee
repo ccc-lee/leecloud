@@ -1,0 +1,224 @@
+/-!
+`[[native]]`: programs of the server's owner beside the apps (Cloudflare has
+no such thing). leecloud starts them, watches their health, starts them again
+and passes on the requests for their hosts. Only commands written in
+leecloud.toml run, as argument lists, never through a shell.
+-/
+
+import Registry
+
+structure Native where
+  cfg : J
+  logs : Logs
+  healthy : IO.Ref Bool
+  /-- Failed checks in a row, and whether one ever passed. -/
+  failures : IO.Ref Nat
+  passed : IO.Ref Bool
+  restarts : IO.Ref Nat
+  pid : IO.Ref Nat
+
+namespace Native
+
+def shape : Shape := [("name", "s!"), ("command", "S!"), ("cwd", "s"), ("port", "n!"), ("hosts", "S"), ("env", "t"),
+  ("health_path", "s"), ("restart", "b"), ("isolate", "b"), ("memory_mb", "n"), ("cpu", "f"), ("health_failures", "n")]
+
+def problem (j : J) : Option String :=
+  let name := j.getStr "name"
+  if name.isEmpty || !(name.data.all (fun c => c.isAlphanum || c == '-')) then some s!"[[native]] name 只能用英數字與 -：{name}"
+  else if (j.getStrs "command").isEmpty then some s!"[[native]] {name} 的 command 不能是空的"
+  else if j.getNat "port" 0 == 0 then some s!"[[native]] {name} 的 port 不能是 0"
+  else shape.check true s!"[[native]] {name} " j
+
+def new (cfg : J) : Co Native := do
+  match problem cfg with
+  | some m => bailMsg m
+  | none => pure ()
+  let logs ← Logs.new (cfg.getStr "name") none 0
+  io (do
+    let h ← IO.mkRef false
+    let f ← IO.mkRef 0
+    let p ← IO.mkRef false
+    let r ← IO.mkRef 0
+    let i ← IO.mkRef 0
+    return ⟨cfg, logs, h, f, p, r, i⟩)
+
+def name (n : Native) : String := n.cfg.getStr "name"
+def port (n : Native) : Nat := n.cfg.getNat "port" 0
+
+def status (n : Native) : IO J := do
+  let h ← n.healthy.get
+  let p ← n.pid.get
+  let r ← n.restarts.get
+  return .obj [("name", .str n.name), ("kind", .str "native"), ("hosts", J.strs (n.cfg.getStrs "hosts")), ("port", J.nat n.port),
+    ("command", J.strs (n.cfg.getStrs "command")), ("isolate", .bool (n.cfg.getBool "isolate" false)),
+    ("memory_mb", n.cfg.at_ "memory_mb"), ("cpu", n.cfg.at_ "cpu"), ("healthy", .bool h),
+    ("pid", if p == 0 then J.null else J.nat p), ("restarts", J.nat r)]
+
+/-- A GET that has to answer below 400 within 2 seconds. -/
+def check (n : Native) : Co Bool := do
+  let go : Co Bool := do
+    let (r, c) ← fetch ⟨"", false⟩ "GET" s!"http://127.0.0.1:{n.port}{(n.cfg.getStr? "health_path").getD "/"}" [("host", "127.0.0.1")] none
+    c.close
+    return decide (r.status < 400)
+  match ← (timeout 2000 go).attempt with
+  | .ok (some b) => return b
+  | _ => return false
+
+partial def healthLoop (n : Native) (stop : Stop) : Co Unit := do
+  let ok ← n.check
+  let was ← io n.healthy.get
+  io (n.healthy.set ok)
+  io (if ok then do
+      n.failures.set 0
+      n.passed.set true
+    else n.failures.add 1)
+  if ok != was then io (logInfo s!"[native:{n.name}] 健康檢查{if ok then "通過" else "失敗"}")
+  let over ← stop.sleep 5000
+  if !over then healthLoop n stop
+
+def systemDirs : List String := ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/lib32", "/etc/ssl", "/etc/ca-certificates", "/etc/resolv.conf"]
+
+/-- What a program in a cage sees of the system, for bubblewrap. -/
+def systemBinds : IO (List String) := do
+  let mut out : List String := []
+  for d in systemDirs do
+    let k ← Fs.kind d
+    if k != 0 then
+      let r ← Fs.realD d
+      out := out ++ (if r == d then ["--ro-bind", d, d] else ["--symlink", r, d])
+  return out
+
+/-- A program on the PATH. -/
+def which (n : String) : IO (Option String) := do
+  let p ← C.env "PATH"
+  let mut found : Option String := none
+  for d in p.splitOn ":" do
+    if found.isNone then
+      let f ← Fs.isFile (d ++ "/" ++ n)
+      if f then found := some (d ++ "/" ++ n)
+  return found
+
+/-- `isolate`: bubblewrap with the system read-only, `cwd` writable, the
+network shared (the program has to listen on 127.0.0.1). -/
+def caged (n : Native) (argv : List String) : Co (List String) := do
+  if !(n.cfg.getBool "isolate" false) then return argv
+  match ← io (which "bwrap") with
+  | none => raiseMsg "isolate 需要 bubblewrap（bwrap；Debian：apt install bubblewrap）"
+  | some bw => do
+    let sys ← io systemBinds
+    let uid ← io C.uid
+    let cwd := match n.cfg.getStr? "cwd" with
+      | some c => ["--bind", c, c, "--chdir", c]
+      | none => []
+    return [bw, "--die-with-parent", "--new-session", "--unshare-all", "--share-net", "--unshare-user", "--disable-userns",
+      "--cap-drop", "ALL", "--hostname", "native"] ++ sys ++ ["--uid", toString uid.val, "--gid", toString uid.val, "--proc", "/proc",
+      "--dev", "/dev", "--tmpfs", "/tmp"] ++ cwd ++ ["--"] ++ argv
+
+/-- A decimal number in hundredths. -/
+def centi (s : String) : Nat :=
+  let ps := s.splitOn "."
+  let whole := ((ps.getD 0 "0").toNat?).getD 0
+  let frac := (ps.getD 1 "" ++ "00").take 2
+  whole * 100 + (frac.toNat?).getD 0
+
+/-- Limits by cgroup v2; without the rights for it only a warning. -/
+def limit (n : Native) (pid : Nat) : Co Unit := do
+  let mem := n.cfg.getNat? "memory_mb"
+  let cpu := n.cfg.getStr? "cpu"
+  let cpuNum := match n.cfg.at_ "cpu" with
+    | .num s => some s
+    | _ => cpu
+  if mem.isNone && cpuNum.isNone then return ()
+  let dir := s!"/sys/fs/cgroup/leecloud-native-{n.name}"
+  match ← (do
+    Fs.mkdirs dir
+    match mem with
+    | some mb => Fs.write (dir ++ "/memory.max") (toString (mb * 1048576))
+    | none => pure ()
+    match cpuNum with
+    | some c => Fs.write (dir ++ "/cpu.max") s!"{centi c * 1000} 100000"
+    | none => pure ()
+    Fs.write (dir ++ "/cgroup.procs") (toString pid)).attempt with
+  | .ok _ => return ()
+  | .error e => io (logWarn s!"[native:{n.name}] cgroup 上限設定失敗（{e.msg}），程式照常執行但沒有限制")
+
+/-- Ends when the health checks have failed too often. -/
+partial def watchdog (n : Native) (since : Nat) (over : Stop) : Co Bool := do
+  let ended ← over.sleep 5000
+  if ended then return false
+  let max := n.cfg.getNat "health_failures" 3
+  let f ← io n.failures.get
+  let passed ← io n.passed.get
+  let now ← io nowMs
+  if max > 0 && f ≥ max && (passed || now - since > 60000) then return true
+  watchdog n since over
+
+def runOnce (n : Native) (stop : Stop) : Co Unit := do
+  let argv ← caged n (n.cfg.getStrs "command")
+  let env ← io (passEnv [])
+  let own := (n.cfg.at_ "env").fields.map (fun p => s!"{p.1}={(p.2.str?).getD ""}")
+  let p ← (Proc.start { Cmd.of argv with env := env ++ [s!"PORT={n.port}"] ++ own, cwd := n.cfg.getStr? "cwd" }).context
+    s!"無法啟動 {" ".intercalate argv}"
+  let pid ← io (C.procPid (u p.h))
+  io (n.pid.set pid.val)
+  limit n pid.val
+  let o ← io (p.pipe 1)
+  let e ← io (p.pipe 2)
+  spawn (pipeLines o (fun l => n.logs.push "console" l true))
+  spawn (pipeLines e (fun l => n.logs.push "error" l true))
+  io (logInfo s!"[native:{n.name}] 已啟動（pid {pid.val}，127.0.0.1:{n.port}）")
+  io (n.failures.set 0)
+  io (n.passed.set false)
+  let now ← io nowMs
+  let ended ← io Stop.new
+  spawn (do
+    let sick ← n.watchdog now ended
+    if sick then
+      let f ← io n.failures.get
+      io (logWarn s!"[native:{n.name}] 健康檢查連續失敗 {f} 次，殺掉重啟")
+      io (p.kill true))
+  spawn (do
+    stop.bell.wait
+    if !(← io ended.isSet.get) then io (p.kill true))
+  let st ← p.wait
+  ended.set
+  io p.free
+  io (n.pid.set 0)
+  io (n.healthy.set false)
+  if !(← io stop.isSet.get) then io (logWarn s!"[native:{n.name}] 程序結束：{st}")
+
+/-- Keeps the program running until `stop`. -/
+partial def supervise (n : Native) (stop : Stop) (backoff : Nat) : Co Unit := do
+  if (← io stop.isSet.get) then return ()
+  match ← (n.runOnce stop).attempt with
+  | .ok _ => pure ()
+  | .error e => io (logWarn s!"[native:{n.name}] 啟動失敗：{e.msg}")
+  if !(n.cfg.getBool "restart" true) then return ()
+  if (← io stop.isSet.get) then return ()
+  io (n.restarts.add 1)
+  let _ ← stop.sleep backoff
+  n.supervise stop (Nat.min (backoff * 2) 30000)
+
+/-- Passes a request on to the program. -/
+def answer (n : Native) (req : Req) : Co Resp := do
+  let own : Headers := [("x-forwarded-for", req.peer), ("x-forwarded-proto", if req.tls then "https" else "http")]
+    ++ ((Headers.get? req.headers "host").toList.map (fun h => ("x-forwarded-host", h)))
+  let hs := workerHeaders req.headers own
+  let host := s!"127.0.0.1:{n.port}"
+  match ← (dialTcp "127.0.0.1" n.port).attempt with
+  | .error e => return Resp.text 502 s!"leecloud：native 應用 {n.name} 連不上（{host}）：{e.msg}\n"
+  | .ok c =>
+    if isUpgrade req.headers then tunnel c req req.target host hs none
+    else match ← (do
+      io (putReqHead c req.method req.target (("host", host) :: ("connection", "close") :: hs) req.body.len (hasBody req.headers))
+      c.flush
+      if hasBody req.headers then sendBody c req.body req.body.len.isNone
+      readReply c req.method : Co Reply).attempt with
+    | .error e => do
+      c.close
+      return Resp.text 502 s!"leecloud：native 應用 {n.name} 連不上（{host}）：{e.msg}\n"
+    | .ok r => return ⟨r.status, r.headers.filter (fun p => !(hopByHop.contains p.1)), .stream r.body c.close, none, false⟩
+
+def side (n : Native) : Side := ⟨n.name, n.cfg.getStrs "hosts", n.port, n.answer, n.status, n.logs⟩
+
+end Native

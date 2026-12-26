@@ -1,0 +1,466 @@
+/-!
+The admin port: a page to look at and an API for `leecloud deploy` and the
+rest. With a token set, everything but `/`, `/health` and `/metrics` asks for
+`Authorization: Bearer <token>` (or `?token=`). The tokens of `[dynamic]`
+and `[install]` open only what their apps need.
+-/
+
+import Deploy
+import Email
+import Ai
+import Analytics
+
+structure Admin where
+  version : String
+  dep : Deployer
+  queues : Queues
+  analytics : Analytics
+  mailer : Mailer
+  ai : Ai
+  token : Option String
+  /-- Set once the server is told to stop: `/health` then says 503. -/
+  draining : Stop
+
+/-- Who asks. -/
+inductive Who where
+  | full
+  | dynamic
+  | install
+
+namespace Admin
+
+def reg (a : Admin) : Registry := a.dep.reg
+
+def plain (status : Nat) (s : String) : Resp := Resp.text status (s ++ "\n")
+def ok (j : J) : Co Resp := io (Resp.json 200 j)
+def noApp (n : String) : Resp := plain 404 s!"找不到應用 {n}"
+
+/-! ## Reading -/
+
+def workersJson (a : App) (more : Bool) : IO J := do
+  match a.pool with
+  | none => return .null
+  | some p => do
+    let r ← p.readyCount
+    let s ← p.sleepingCount
+    let n ← p.restarts.get
+    return .obj ([("ready", J.nat r), ("total", J.nat p.size), ("sleeping", J.nat s)]
+      ++ (if more then [("restarts", J.nat n)] else []))
+
+def pickFields (ks : List String) (j : J) : J := .obj (ks.map (fun k => (k, j.at_ k)))
+
+def health (a : Admin) : Co Resp := do
+  let slots ← io a.reg.all
+  let mut apps : List (String × J) := []
+  for s in slots do
+    let w ← io (do
+      let x ← s.get
+      workersJson x false)
+    apps := apps ++ [(s.name, .obj [("workers", w)])]
+  let sides ← io a.reg.sides.get
+  let mut ns : List (String × J) := []
+  for s in sides do
+    let j ← io s.status
+    ns := ns ++ [(s.name, pickFields ["healthy", "pid", "restarts"] j)]
+  let stop ← io a.draining.isSet.get
+  io (Resp.json (if stop then 503 else 200)
+    (.obj [("status", .str (if stop then "draining" else "ok")), ("apps", .obj apps), ("natives", .obj ns)]))
+
+def metrics (a : Admin) : Co Resp := do
+  let out ← io Buf.new
+  io (out.put Metrics.help)
+  let slots ← io a.reg.all
+  for s in slots do
+    io (do
+      let x ← s.get
+      let n ← (match x.pool with
+        | some p => p.restarts.get
+        | none => pure 0 : IO Nat)
+      s.shared.metrics.render s.name n out
+      let c := s.shared.cache
+      let q := s.name.replace "\"" ""
+      match c.edge with
+      | some e => do
+        let h ← c.hits.get
+        let m ← c.misses.get
+        let (_, b) ← e.stats
+        out.put s!"leecloud_cache_hits_total\{app=\"{q}\"} {h}\n"
+        out.put s!"leecloud_cache_misses_total\{app=\"{q}\"} {m}\n"
+        out.put s!"leecloud_cache_bytes\{app=\"{q}\",cache=\"edge\"} {b}\n"
+      | none => pure ()
+      let (_, b) ← c.api.stats
+      out.put s!"leecloud_cache_bytes\{app=\"{q}\",cache=\"api\"} {b}\n")
+  io (out.put "# HELP leecloud_native_healthy native 程式健康檢查（1 通過、0 失敗）\n# TYPE leecloud_native_healthy gauge\n# HELP leecloud_native_restarts_total native 程式重啟次數\n# TYPE leecloud_native_restarts_total counter\n")
+  let sides ← io a.reg.sides.get
+  for s in sides do
+    io (do
+      let j ← s.status
+      out.put s!"leecloud_native_healthy\{app=\"{s.name}\"} {if j.getBool "healthy" false then 1 else 0}\n"
+      out.put s!"leecloud_native_restarts_total\{app=\"{s.name}\"} {j.getNat "restarts" 0}\n")
+  io (out.put "# HELP leecloud_queue_messages 佇列裡的訊息數\n# TYPE leecloud_queue_messages gauge\n")
+  let ds ← a.queues.depth
+  for (q, n) in ds do
+    io (out.put s!"leecloud_queue_messages\{queue=\"{q.replace "\"" ""}\"} {n}\n")
+  return ⟨200, [("content-type", "text/plain; version=0.0.4; charset=utf-8")], .buf out, none, false⟩
+
+def currentOf (a : Admin) (name : String) : IO J := do
+  let m ← Manifest.load a.dep.root name
+  return m.at_ "current"
+
+def apps (a : Admin) : Co Resp := do
+  let sides ← io a.reg.sides.get
+  let mut out : List J := []
+  for s in sides do
+    let j ← io s.status
+    out := out ++ [j]
+  let slots ← io a.reg.all
+  for s in slots do
+    let j ← io (do
+      let x ← s.get
+      let k ← a.reg.kind s.name
+      let hs ← a.reg.hostsOf s.name
+      let v ← a.currentOf s.name
+      return J.obj [("name", .str s.name), ("dynamic", .bool (k == .dynamic)), ("kind", .str k.text), ("hosts", J.strs hs),
+        ("dir", .str x.dir), ("instances", match x.pool with
+          | some p => J.nat p.size
+          | none => J.null), ("version", v)])
+    out := out ++ [j]
+  ok (.arr out)
+
+def statsOf (a : Admin) (s : Slot) : IO J := do
+  let x ← s.get
+  let c := s.shared.cache
+  let m ← s.shared.metrics.snapshot
+  let hs ← a.reg.hostsOf s.name
+  let v ← a.currentOf s.name
+  let w ← workersJson x true
+  let hits ← c.hits.get
+  let miss ← c.misses.get
+  let bytes ← (match c.edge with
+    | some e => do
+      let r ← e.stats
+      return r.2
+    | none => pure 0 : IO Nat)
+  let (_, api) ← c.api.stats
+  let names := fun (k f : String) => J.strs ((Wrangler.list x.cfg k).map (fun d => d.getStr f))
+  let m := m.set "name" (.str s.name)
+  let m := m.set "dir" (.str x.dir)
+  let m := m.set "version" v
+  let m := m.set "hosts" (J.strs hs)
+  let m := m.set "workers" w
+  let m := m.set "cache" (.obj [("enabled", .bool c.edge.isSome), ("hits", J.nat hits), ("misses", J.nat miss),
+    ("bytes", J.nat bytes), ("api_bytes", J.nat api)])
+  return m.set "bindings_config" (.obj [("d1", names "d1_databases" "binding"), ("kv", names "kv_namespaces" "binding"),
+    ("r2", names "r2_buckets" "binding"), ("durable_objects", J.strs ((Wrangler.durables x.cfg).map (fun d => d.getStr "name"))),
+    ("queues", J.strs ((Wrangler.producers x.cfg).map (fun q => q.getStr "queue"))), ("workflows", names "workflows" "name"),
+    ("crons", J.strs (Wrangler.crons x.cfg))])
+
+def stats (a : Admin) : Co Resp := do
+  let slots ← io a.reg.all
+  let mut out : List J := []
+  for s in slots do
+    let j ← io (a.statsOf s)
+    out := out ++ [j]
+  let sides ← io a.reg.sides.get
+  let mut ns : List J := []
+  for s in sides do
+    let j ← io s.status
+    ns := ns ++ [j]
+  let stop ← io a.draining.isSet.get
+  ok (.obj [("version", .str a.version), ("draining", .bool stop), ("token_required", .bool a.token.isSome),
+    ("apps", .arr out), ("natives", .arr ns)])
+
+/-! ## Logs -/
+
+def logsOf (a : Admin) (name : String) : IO (Option Logs) := do
+  match ← a.reg.find name with
+  | some s => return some s.shared.logs
+  | none => do
+    let sides ← a.reg.sides.get
+    return (sides.find? (fun s => s.name == name)).map (fun s => s.logs)
+
+/-- Server-sent events: the last `n` lines, then each new one. -/
+def tail (g : Logs) (n : Nat) : Co Resp := do
+  let rt ← theRt
+  let pending ← io Buf.new
+  let bell ← io Bell.new
+  let put := fun (l : LogLine) => do
+    let t ← (g.lineJson l).text
+    pending.put "data: "
+    pending.put t
+    pending.put "\n\n"
+  let id ← io (do
+    let ls ← g.recent n
+    for l in ls do put l
+    g.subscribe (fun l => do
+      put l
+      rt.ring bell))
+  let next := fun (b : Buf) => do
+    let k ← io pending.len
+    if k == 0 then bell.waitMs 15000
+    let k ← io pending.len
+    io (if k == 0 then b.put ":\n\n" else do
+      let _ ← b.take pending nowhere
+      pure ())
+    return true
+  return ⟨200, [("content-type", "text/event-stream"), ("cache-control", "no-cache")], .stream ⟨next, none⟩ (io (do
+    g.unsubscribe id
+    pending.free)), none, false⟩
+
+/-! ## Tokens -/
+
+def bearer (req : Req) : Option String := match Headers.get? req.headers "authorization" with
+  | some v => if v.startsWith "Bearer " then some (v.drop 7) else none
+  | none => none
+
+def given (req : Req) : Option String := match bearer req with
+  | some t => some t
+  | none => ((req.query.getD "").splitOn "&").findSome? (fun kv => if kv.startsWith "token=" then some (kv.drop 6) else none)
+
+/-- What the `[install]` token opens. -/
+def installMay (a : Admin) (m : String) (path : List String) : IO Bool := do
+  match path with
+  | ["apps"] => return m == "GET"
+  | ["email"] => return m == "GET"
+  | ["ai"] => return m == "GET"
+  | "apps" :: name :: rest => do
+    let k ← a.reg.kind name
+    let s ← a.reg.find name
+    let inst := k == .installed && s.isSome
+    return (match rest with
+      | [] => (m == "PUT" && (inst || s.isNone)) || (m == "DELETE" && inst)
+      | ["logs"] => inst && m == "GET"
+      | ["versions"] => inst && m == "GET"
+      | ["grants"] => inst && (m == "GET" || m == "PUT")
+      | ["rollback"] => inst && m == "POST"
+      | ["secrets", _] => inst && m == "PUT"
+      | _ => false)
+  | _ => return false
+
+/-- What the `[dynamic]` token opens: apps whose names have the prefix. -/
+def dynamicMay (a : Admin) (m : String) (path : List String) : Bool :=
+  match a.dep.dynamic, path with
+  | some c, "apps" :: name :: rest => name.startsWith c.pre && (match rest with
+    | [] => m == "PUT" || m == "DELETE"
+    | ["logs"] => m == "GET"
+    | ["versions"] => m == "GET"
+    | _ => false)
+  | _, _ => false
+
+/-- Who asks, or the answer that turns them away. -/
+def who (a : Admin) (req : Req) (path : List String) : IO (Except Resp Who) := do
+  let g := given req
+  let is := fun (t : Option String) => t.isSome && t == g
+  if is (a.dep.install.bind (fun c => c.token)) then
+    let may ← a.installMay req.method path
+    return if may then .ok .install else .error (plain 403 "這個 token 只能管理安裝的應用")
+  if is (a.dep.dynamic.bind (fun c => c.token)) then
+    return if a.dynamicMay req.method path then .ok .dynamic else .error (plain 403 "這個 token 只能管理執行中新增的應用")
+  if a.token.isSome && !(is a.token) then return .error (plain 401 "需要管理 token")
+  return .ok .full
+
+/-! ## Acting -/
+
+def upload (a : Admin) (who : Who) (name : String) (req : Req) (message : String) : Co Resp := do
+  let (v, created) ← (match who with
+    | .install => a.dep.putInstalled name req.body message
+    | .dynamic => a.dep.putDynamic name req.body message
+    | .full => a.dep.putApp name req.body message : Co (J × Bool))
+  let hs ← io (a.reg.hostsOf name)
+  io (Resp.json (if created then 201 else 200)
+    (.obj [("app", .str name), ("created", .bool created), ("version", v), ("hosts", J.strs hs)]))
+
+def addVersion (a : Admin) (name : String) (req : Req) (message : String) (activate : Bool) : Co Resp := do
+  let v ← a.dep.store name req.body message
+  let id := v.getStr "id"
+  if activate then
+    (a.dep.activate name (some id)).context s!"版本 {id} 已上傳但啟用失敗，目前版本沒有變"
+  ok (.obj [("version", v), ("active", .bool activate)])
+
+def testMail (a : Admin) (to : String) : Co Resp := do
+  let d ← io (Email.describe a.mailer)
+  let from_ := d.getStr "from"
+  let id ← io (randomHex 16)
+  let now ← io C.httpDate
+  scoped (fun raw => do
+    io (raw.put s!"From: leecloud <{from_}>\r\nTo: <{to}>\r\nSubject: leecloud test\r\nDate: {now.replace "GMT" "+0000"}\r\nMessage-ID: <{id}@leecloud>\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n這是 leecloud 的測試信，寄信的設定可以用。\r\n")
+    Email.send a.mailer .null from_ [to] raw)
+  ok (.obj [("ok", .bool true)])
+
+def clampNat (n lo hi : Nat) : Nat := Nat.max lo (Nat.min n hi)
+
+def queueCall (a : Admin) (queue : String) (rest : List String) (body : J) : Co Resp := do
+  match rest with
+  | [] => do
+    let ct := (body.getStr? "contentType").getD "json"
+    let v := body.at_ "body"
+    let text ← io (match ct == "json", v.str? with
+      | false, some s => pure s
+      | _, _ => v.text)
+    let _ ← a.queues.send queue [.obj [("body", .str text), ("contentType", .str ct), ("delaySeconds", body.at_ "delaySeconds")]]
+    ok (.obj [("success", .bool true)])
+  | ["pull"] => do
+    let ms ← a.queues.pull queue (clampNat (body.getNat "batch_size" 5) 1 100) (Nat.min (body.getNat "visibility_timeout_ms" 30000) 43200000)
+    ok (.obj [("messages", .arr ms)])
+  | ["ack"] => do
+    let acks := (body.at_ "acks").items.filterMap (fun x => x.getStr? "lease_id")
+    let retries := (body.at_ "retries").items.filterMap (fun x => (x.getStr? "lease_id").map (fun i => (i, x.getNat "delay_seconds" 0)))
+    let (x, y) ← a.queues.ackPulled acks retries
+    ok (.obj [("ackCount", J.nat x), ("retryCount", J.nat y)])
+  | _ => return Resp.empty 404
+
+/-- `/apps/<name>/…` for an app that has to be there. -/
+def appCall (a : Admin) (s : Slot) (m : String) (rest : List String) (req : Req) (q : List (String × String)) : Co Resp := do
+  let name := s.name
+  let root := a.dep.root
+  match m, rest with
+  | "GET", ["versions"] => do
+    let v ← io (Manifest.load root name)
+    ok (.obj [("current", v.at_ "current"), ("versions", .arr (Manifest.versions v))])
+  | "POST", ["versions"] => a.addVersion name req ((q.lookup "message").getD "") ((q.lookup "activate").getD "true" != "false")
+  | "POST", ["versions", id, "activate"] => do
+    let to := if id == "path" then none else some id
+    a.dep.activate name to
+    ok (.obj [("current", J.opt to)])
+  | "POST", ["rollback"] => do
+    let to ← a.dep.rollback name
+    ok (.obj [("current", J.opt to)])
+  | "POST", ["reload"] => do
+    a.dep.reload name
+    ok (.obj [("reloaded", .str name)])
+  | "GET", ["secrets"] => do
+    let xs ← io (loadSecrets root name)
+    ok (.obj [("secrets", J.strs (xs.map (·.1)))])
+  | "PUT", ["secrets", key] => do
+    let v ← req.body.text
+    Secrets.put root name key v
+    (a.dep.reload name).context "密鑰已存，但重新載入失敗"
+    ok (.obj [("app", .str name), ("secret", .str key)])
+  | "DELETE", ["secrets", key] => do
+    let was ← Secrets.delete root name key
+    if !was then bail ⟨404, s!"沒有密鑰 {key}"⟩
+    (a.dep.reload name).context "密鑰已刪，但重新載入失敗"
+    ok (.obj [("app", .str name), ("deleted", .str key)])
+  | "POST", ["cache", "purge"] => do
+    let n ← io (match s.shared.cache.edge with
+      | some e => e.purge ((q.lookup "prefix").getD "")
+      | none => pure 0)
+    ok (.obj [("purged", J.nat n)])
+  | "GET", ["grants"] => do
+    let k ← io (a.reg.kind name)
+    if !(k == .installed) then bailMsg s!"{name} 不是安裝的應用"
+    let g ← io (loadGrants root name)
+    let g := [("network", J.bool false), ("email", .bool false), ("ai", .bool false), ("services", .arr [])].foldl
+      (fun (g : J) p => if (g.at_ p.1).isNull then g.set p.1 p.2 else g) g
+    ok g
+  | "PUT", ["grants"] => do
+    let g ← req.body.json
+    a.dep.setGrants name g
+    let g ← io (loadGrants root name)
+    ok g
+  | _, _ => return Resp.empty 404
+
+/-- The routes behind the token. -/
+def inside (a : Admin) (who : Who) (req : Req) (path : List String) (q : List (String × String)) : Co Resp := do
+  let m := req.method
+  let num := fun (k : String) (d : Nat) => ((q.lookup k).bind String.toNat?).getD d
+  match m, path with
+  | "GET", ["apps"] => a.apps
+  | "GET", ["stats"] => a.stats
+  | "GET", ["queues"] => do
+    let ds ← a.queues.depth
+    ok (.arr (ds.map (fun p => .obj [("queue", .str p.1), ("messages", J.nat p.2)])))
+  | "GET", ["email"] => do
+    let j ← io (Email.describe a.mailer)
+    ok j
+  | "PUT", ["email"] => do
+    let c ← req.body.json
+    Email.setCfg a.mailer c
+    let j ← io (Email.describe a.mailer)
+    ok j
+  | "DELETE", ["email"] => do
+    io (Email.clearCfg a.mailer)
+    let j ← io (Email.describe a.mailer)
+    ok j
+  | "POST", ["email", "test"] => do
+    let b ← req.body.json
+    a.testMail (b.getStr "to")
+  | "GET", ["ai"] => do
+    let j ← io a.ai.describe
+    ok j
+  | "PUT", ["ai"] => do
+    let c ← req.body.json
+    a.ai.setCfg c
+    let j ← io a.ai.describe
+    ok j
+  | "DELETE", ["ai"] => do
+    io a.ai.clearCfg
+    let j ← io a.ai.describe
+    ok j
+  | "POST", ["ai", "test"] => do
+    let r ← a.ai.run "(test)" "@cf/meta/llama-3.1-8b-instruct"
+      (.obj [("prompt", .str "Reply with the single word OK."), ("max_tokens", J.nat 10)])
+    ok (.obj [("ok", .bool true), ("response", r.at_ "response")])
+  | "GET", ["ai", "usage"] => do
+    let rs ← a.ai.usageOf (clampNat (num "days" 30) 1 366)
+    ok (.obj [("usage", .arr rs)])
+  | "POST", ["analytics", "sql"] => do
+    let sql ← req.body.text
+    let j ← a.analytics.query sql
+    ok j
+  | "POST", "queues" :: queue :: "messages" :: rest => do
+    let b ← req.body.json
+    a.queueCall queue rest b
+  | "PUT", ["apps", name] => a.upload who name req ((q.lookup "message").getD "")
+  | "DELETE", ["apps", name] => do
+    let purge := (q.lookup "purge").getD "false" == "true"
+    a.dep.deleteApp name purge
+    ok (.obj [("deleted", .str name), ("purged", .bool purge)])
+  | "GET", ["apps", name, "logs"] => do
+    match ← io (a.logsOf name) with
+    | none => return noApp name
+    | some g => do
+      let ls ← io (g.recent (num "n" 100))
+      ok (.arr (ls.map g.lineJson))
+  | "GET", ["apps", name, "tail"] => do
+    match ← io (a.logsOf name) with
+    | none => return noApp name
+    | some g => tail g (num "n" 20)
+  | _, "apps" :: name :: rest => do
+    match ← io (a.reg.find name) with
+    | none => return noApp name
+    | some s => a.appCall s m rest req q
+  | _, _ => return Resp.empty 404
+
+def pageText : IO String := do
+  let n ← C.embedCount
+  let mut out := ""
+  for i in List.range n.val do
+    let name ← C.embedName (u i)
+    if name == "web/dashboard.html" then
+      let t ← withBuf (fun b => do
+        C.embedGet (u i) (u b.h)
+        b.text)
+      out := t
+  return out
+
+def handle (a : Admin) (req : Req) : Co Resp := do
+  let parts := (req.path.splitOn "/").filter (fun s => !s.isEmpty)
+  let mut path : List String := []
+  for p in parts do
+    let d ← io (C.pctDec p (u 0))
+    path := path ++ [d]
+  match req.method, path with
+  | "GET", [] => do
+    let t ← io pageText
+    return (Resp.html t).with_ "cache-control" "no-cache"
+  | "GET", ["health"] => a.health
+  | "GET", ["metrics"] => a.metrics
+  | _, _ => do
+    match ← io (a.who req path) with
+    | .error r => return r
+    | .ok w => do
+      let q ← io (queryParams (req.query.getD ""))
+      a.inside w req path q
+
+end Admin

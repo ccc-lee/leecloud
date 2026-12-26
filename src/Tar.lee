@@ -1,0 +1,322 @@
+/-!
+tar archives, plain or gzipped: deployed versions, backups, R2 exports.
+Reads ustar with GNU long names and pax paths; writes ustar with GNU long
+names. Everything streams, so an archive may be larger than memory.
+-/
+
+import Http
+import Fs
+
+namespace Tar
+
+/-! ## Reading -/
+
+/-- An archive being read: `buf` holds what is unpacked and not yet used. -/
+structure Rd where
+  src : Source
+  gz : Option UInt64
+  packed : Buf
+  buf : Buf
+  ended : IO.Ref Bool
+
+/-- Unpacks some more; false at the end. -/
+def more (r : Rd) : Co Bool := do
+  if (← io r.ended.get) then return false
+  match r.gz with
+  | none => do
+    let m ← r.src.next r.buf
+    if !m then io (r.ended.set true)
+    return true
+  | some z => do
+    let m ← r.src.next r.packed
+    let ok ← io (C.zipRun z (u r.packed.h) (u r.buf.h) (u 0))
+    if ok.val == 0 then bailMsg "不是正確的 gzip 檔"
+    if !m then io (r.ended.set true)
+    return true
+
+/-- At least `n` bytes in `buf`, or false when the archive ends before. -/
+partial def need (r : Rd) (n : Nat) : Co Bool := do
+  let have_ ← io r.buf.len
+  if have_ ≥ n then return true
+  let m ← more r
+  if m then need r n else return false
+
+/-- An octal field. -/
+def octal (s : String) : Nat :=
+  ((s.data.dropWhile (fun c => c == ' ')).takeWhile Char.isDigit).foldl (fun a c => a * 8 + (c.toNat - 48)) 0
+
+def field (b : Buf) (off n : Nat) : IO String := do
+  let s ← b.raw off n
+  return s.takeWhile (fun c => c.toNat != 0)
+
+/-- A number field: octal, or base 256 when the first byte says so. -/
+def number (b : Buf) (off n : Nat) : IO Nat := do
+  let f ← b.get off
+  if f < 128 then
+    let s ← field b off n
+    return octal s
+  let mut v := f - 128
+  for i in List.range (n - 1) do
+    let x ← b.get (off + 1 + i)
+    v := v * 256 + x
+  return v
+
+structure Entry where
+  name : String
+  /-- '0' a file, '5' a folder. -/
+  kind : Char
+  size : Nat
+  mode : Nat
+
+/-- Passes `n` bytes of the archive to `f`, a piece at a time. -/
+partial def feed (r : Rd) (n : Nat) (f : Buf → Co Unit) : Co Unit := do
+  if n == 0 then return ()
+  let ok ← need r 1
+  if !ok then bailMsg "壓縮檔不完整"
+  let k ← scoped (fun t => do
+    let k ← io (t.take r.buf (Nat.min n 262144))
+    f t
+    return k)
+  feed r (n - k) f
+
+/-- Skips the padding after `n` bytes. -/
+def pad (r : Rd) (n : Nat) : Co Unit := do
+  let p := (512 - n % 512) % 512
+  if p > 0 then
+    let _ ← need r p
+    io (r.buf.drop p)
+
+def small (r : Rd) (n : Nat) : Co String := do
+  if n > 1048576 then bailMsg "壓縮檔的標頭太大"
+  let ok ← need r n
+  if !ok then bailMsg "壓縮檔不完整"
+  let s ← io (r.buf.str 0 n)
+  io (r.buf.drop n)
+  pad r n
+  return s
+
+/-- `path` in the records of a pax header. -/
+def paxPath (s : String) : Option String :=
+  (s.splitOn "\n").findSome? (fun l => match l.indexOf? " " with
+    | some i => if (l.drop (i + 1)).startsWith "path=" then some (l.drop (i + 6)) else none
+    | none => none)
+
+/-- Calls `f` on each entry with a reader of its content, which `f` must
+use up or leave alone altogether. -/
+partial def entries (r : Rd) (long : Option String) (f : Entry → ((Buf → Co Unit) → Co Unit) → Co Unit) : Co Unit := do
+  let ok ← need r 512
+  if !ok then return ()
+  let first ← io (r.buf.get 0)
+  if first == 0 then return ()
+  let name ← io (field r.buf 0 100)
+  let mode ← io (number r.buf 100 8)
+  let size ← io (number r.buf 124 12)
+  let kind ← io (r.buf.get 156)
+  let magic ← io (field r.buf 257 5)
+  let prefix_ ← io (if magic == "ustar" then field r.buf 345 155 else pure "")
+  io (r.buf.drop 512)
+  let k := Char.ofNat kind
+  if k == 'L' then
+    let s ← small r size
+    entries r (some (s.takeWhile (fun c => c.toNat != 0))) f
+  else if k == 'x' then
+    let s ← small r size
+    entries r (match paxPath s with
+      | some p => some p
+      | none => long) f
+  else if k == 'g' || k == 'K' then
+    let _ ← small r size
+    entries r long f
+  else do
+    -- ustar's prefix; GNU archives use those bytes otherwise ("ustar " then)
+    let full := if prefix_.isEmpty then name else prefix_ ++ "/" ++ name
+    let e : Entry := ⟨long.getD full, if kind == 0 || k == '7' then '0' else k, size, mode⟩
+    let used ← io (IO.mkRef false)
+    f e (fun g => do
+      io (used.set true)
+      feed r size g)
+    if !(← io used.get) then feed r size (fun _ => pure ())
+    pad r size
+    entries r none f
+
+def optZip (gz : Bool) (kind level : Nat) : IO (Option UInt64) := do
+  if gz then
+    let z ← C.zipNew (u kind) (u level)
+    return some z
+  return none
+
+/-- Reads an archive; `gz`: it is compressed. -/
+def read (src : Source) (gz : Bool) (f : Entry → ((Buf → Co Unit) → Co Unit) → Co Unit) : Co Unit := do
+  scoped (fun p => scoped (fun b => do
+    let ended ← io (IO.mkRef false)
+    let z ← io (optZip gz 3 0)
+    (entries ⟨src, z, p, b, ended⟩ none f).finally (match z with
+      | some z => C.zipFree z
+      | none => pure ())))
+
+/-- An archive's name, made relative and checked: `none` for `..` and `/x`. -/
+def safeName (n : String) : Option String :=
+  if n.startsWith "/" then none
+  else
+    let ps := (n.splitOn "/").filter (fun s => !s.isEmpty && s != ".")
+    if ps.contains ".." then none else some ("/".intercalate ps)
+
+def writeOut (path : String) (mode : Nat) (body : (Buf → Co Unit) → Co Unit) : Co Unit := do
+  let r ← io (C.openFd path (u 1) (u mode))
+  if r.val == 0 then
+    let e ← io (cErr s!"寫不了 {path}")
+    bail e
+  (body (fun b => needOk s!"寫不了 {path}" (C.write (u (r.val - 1)) (u b.h)))).finally (C.fdClose (u (r.val - 1)))
+
+/-- Unpacks files and folders into `dir` (never links or devices); how many
+files, and their bytes. -/
+def unpack (src : Source) (gz : Bool) (dir : String) (skip : String → Bool) (before : String → Co Unit) : Co (Nat × Nat) := do
+  let files ← io (IO.mkRef 0)
+  let bytes ← io (IO.mkRef 0)
+  read src gz (fun e body => do
+    if (e.kind == '0' || e.kind == '5') && !skip (Path'.name (e.name.dropRightWhile' '/')) then
+      match safeName e.name with
+      | none => bailMsg s!"壓縮檔裡有不安全的路徑：{e.name}"
+      | some n =>
+        if n.isEmpty then return ()
+        let p := dir ++ "/" ++ n
+        if e.kind == '5' then Fs.mkdirs p
+        else do
+          Fs.mkdirs (Path'.parent p)
+          before p
+          writeOut p (if e.mode / 64 % 2 == 1 then 493 else 420) body
+          io (files.add 1)
+          io (bytes.add e.size))
+  let n ← io files.get
+  let b ← io bytes.get
+  return (n, b)
+
+/-! ## Writing -/
+
+/-- An archive being written: to a file, or left in `out`. -/
+structure Wr where
+  fd : Option Nat
+  gz : Option UInt64
+  raw : Buf
+  out : Buf
+
+def create (path : Option String) (gz : Bool) : Co Wr := do
+  let fd ← (match path with
+    | none => pure none
+    | some p => do
+      let r ← io (C.openFd p (u 1) (u 420))
+      if r.val == 0 then
+        let e ← io (cErr s!"無法建立 {p}")
+        bail e
+      return some (r.val - 1) : Co (Option Nat))
+  io (do
+    let z ← optZip gz 1 6
+    let raw ← Buf.new
+    let out ← Buf.new
+    return ⟨fd, z, raw, out⟩)
+
+/-- Hands what is in `raw` on. -/
+def push (w : Wr) (last : Bool) : Co Unit := do
+  match w.gz with
+  | some z => needOk "壓縮失敗" (C.zipRun z (u w.raw.h) (u w.out.h) (u (if last then 2 else 0)))
+  | none => do
+    let _ ← io (w.out.take w.raw nowhere)
+    pure ()
+  match w.fd with
+  | some fd => needOk "寫檔失敗" (C.write (u fd) (u w.out.h))
+  | none => pure ()
+
+def zeros (b : Buf) (n : Nat) : IO Unit := b.put (String.replicate n (Char.ofNat 0))
+
+def oct (w n : Nat) : String :=
+  let d := String.mk (Nat.toDigits 8 n)
+  String.replicate (w - 1 - d.length) '0' ++ d
+
+/-- One header block. `name` has at most 100 bytes. -/
+def block (w : Wr) (name : String) (size mtime mode : Nat) (kind : Char) : IO Unit := withBuf (fun h => do
+  let put := fun (s : String) (n : Nat) => do
+    let a ← h.len
+    h.put s
+    let b ← h.len
+    for _ in List.range (n - (b - a)) do h.putByte 0
+  put name 100
+  put (oct 8 mode) 8
+  put (oct 8 0) 8
+  put (oct 8 0) 8
+  put (oct 12 size) 12
+  put (oct 12 mtime) 12
+  let mut sum := 256
+  for i in List.range 148 do
+    let x ← h.get i
+    sum := sum + x
+  -- the rest: kind and "ustar\0" "00"
+  sum := sum + kind.toNat + 559 + 96
+  h.put (oct 7 sum)
+  h.putByte 0
+  h.putByte 32
+  h.putByte kind.toNat
+  put "" 100
+  put "ustar" 6
+  put "00" 2
+  put "" 247
+  w.raw.putAll h)
+
+/-- The header of an entry, with a long name in an entry of its own. -/
+def header (w : Wr) (name : String) (size mtime mode : Nat) (kind : Char) : IO Unit := do
+  let n := name.byteLen
+  if n > 100 then
+    block w "././@LongLink" (n + 1) 0 420 'L'
+    w.raw.put name
+    for _ in List.range ((512 - (n + 1) % 512) % 512 + 1) do w.raw.putByte 0
+    let short ← withBuf (fun b => do
+      b.put name
+      b.raw 0 90)
+    block w (String.mk (short.data.filter (fun c => c.toNat < 128))) size mtime mode kind
+  else block w name size mtime mode kind
+
+def tail (w : Wr) (size : Nat) : IO Unit := do
+  for _ in List.range ((512 - size % 512) % 512) do w.raw.putByte 0
+
+def addText (w : Wr) (name text : String) : Co Unit := do
+  let n := text.byteLen
+  let now ← io nowSecs
+  io (header w name n now 420 '0')
+  io (w.raw.put text)
+  io (tail w n)
+  push w false
+
+partial def copyIn (w : Wr) (fd off left : Nat) : Co Unit := do
+  if left == 0 then return ()
+  let k ← io (C.pread (u fd) (u w.raw.h) (u off) (u (Nat.min left 262144)))
+  if k.val == 0 then bailMsg "檔案變短了"
+  push w false
+  copyIn w fd (off + k.val) (left - k.val)
+
+/-- Adds a file from the disk. -/
+def addFile (w : Wr) (name path : String) : Co Unit := do
+  let _ ← io (C.stat path)
+  let size ← io C.statSize
+  let mtime ← io C.statMtime
+  let mode ← io C.statMode
+  let r ← io (C.openFd path (u 0) (u 0))
+  if r.val == 0 then
+    let e ← io (cErr s!"讀不到 {path}")
+    bail e
+  io (header w name size.val (mtime.val / 1000000) (if mode.val / 64 % 2 == 1 then 493 else 420) '0')
+  (copyIn w (r.val - 1) 0 size.val).finally (C.fdClose (u (r.val - 1)))
+  io (tail w size.val)
+
+/-- Ends the archive. What is left in `out` is the caller's to free. -/
+def finish (w : Wr) : Co Unit := do
+  io (do for _ in List.range 1024 do w.raw.putByte 0)
+  push w true
+  io (do
+    w.raw.free
+    match w.gz with
+    | some z => C.zipFree z
+    | none => pure ()
+    match w.fd with
+    | some fd => C.fdClose (u fd)
+    | none => pure ())
+
+end Tar

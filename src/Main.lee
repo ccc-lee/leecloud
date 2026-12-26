@@ -23,7 +23,8 @@ def devOpts : List Opt := [
   ⟨"no-sandbox", "", false, "關掉 Node 權限模型沙箱"⟩,
   ⟨"memory-mb", "", true, "每個 Worker 程序的 JS heap 上限（MB）"⟩,
   ⟨"max-block-ms", "", true, "事件迴圈卡住超過幾毫秒就重開程序（0 = 不檢查）"⟩,
-  ⟨"cache-mb", "", true, "閘道快取 Worker 回應的容量（MB）"⟩]
+  ⟨"cache-mb", "", true, "閘道快取 Worker 回應的容量（MB）"⟩,
+  ⟨"admin-port", "", true, "開管理埠（/health、/metrics、log；只聽 127.0.0.1）"⟩]
 
 def devCfg (p : Parsed) : Co ServeCfg := do
   let port ← p.nat "port" 8787
@@ -31,6 +32,7 @@ def devCfg (p : Parsed) : Co ServeCfg := do
   let mem ← p.nat? "memory-mb"
   let block ← p.nat "max-block-ms" 30000
   let cache ← p.nat? "cache-mb"
+  let admin ← p.nat? "admin-port"
   let mut init : List (String × String) := []
   for s in p.all "d1-init" do
     match s.indexOf? "=" with
@@ -40,7 +42,7 @@ def devCfg (p : Parsed) : Co ServeCfg := do
     d1Migrate := p.has "d1-migrate", watch := !(p.has "no-watch"), sandbox := !(p.has "no-sandbox"), memoryMb := mem,
     maxBlockMs := block, cacheMb := cache }
   return { stateDir := p.getD "state" ".leecloud", node := p.getD "node" "node", bind := p.getD "bind" (p.getD "ip" "127.0.0.1"),
-    shutdownTimeout := 10, apps := [app] }
+    shutdownTimeout := 10, admin := admin.map (fun p => { port := p }), apps := [app] }
 
 /-- A command: its name, what follows it, what it does, options, action. -/
 structure Command where
@@ -53,10 +55,10 @@ structure Command where
 def commands : List Command := [
   ⟨"dev", "[應用資料夾]", "開發模式跑一個應用（像 wrangler dev）", devOpts, fun p => do
     let c ← devCfg p
-    Server.run c true⟩,
+    Server.run version c true⟩,
   ⟨"serve", "[leecloud.toml]", "依 leecloud.toml 同時跑多個應用（正式部署用）", [], fun p => do
     let c ← loadServe (p.arg 0 "leecloud.toml")
-    Server.run c false⟩]
+    Server.run version c false⟩]
 
 def help : String :=
   "leecloud " ++ version ++ "：自架的 Cloudflare Workers 平台（Lee + Node.js）\n\n用法：leecloud <指令> [選項]\n\n指令：\n"

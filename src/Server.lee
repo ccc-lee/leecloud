@@ -4,6 +4,8 @@ The whole server: the apps, the bindings API, the entrances, and the end.
 
 import Bindings
 import Background
+import Admin
+import Native
 
 namespace Server
 
@@ -64,10 +66,52 @@ partial def hourly (x : Co Unit) : Co Unit := do
   sleepMs 3600000
   hourly x
 
-def run (cfg : ServeCfg) (dev : Bool) : Co Unit := do
+/-- A token kept in the data folder, for an admin API that has to have one. -/
+def ownToken (root : String) : Co String := do
+  let f := root ++ "/admin-token"
+  let old ← io (Fs.read? f)
+  let t := (old.getD "").trim
+  io (logInfo s!"管理 API 的 token 在 {f}")
+  if t.length ≥ 16 then return t
+  let t ← io (randomHex 16)
+  Fs.writePrivate f t
+  return t
+
+/-- Fills in the tokens that `[dynamic]`, `[install]` and an admin host need. -/
+def withTokens (cfg : ServeCfg) (root : String) : Co ServeCfg := do
+  let host := (cfg.admin.bind (fun a => a.host)).isSome
+  if cfg.dynamic.isNone && cfg.install.isNone && !host then return cfg
+  match cfg.admin with
+  | none => raiseMsg "[dynamic]、[install] 的 API 在管理埠上，需要 [admin]"
+  | some a => do
+    let t ← (match a.token with
+      | some t => pure t
+      | none => ownToken root : Co String)
+    let d ← io (randomHex 16)
+    let i ← io (randomHex 16)
+    return { cfg with
+      admin := some { a with token := some t },
+      dynamic := cfg.dynamic.map (fun c => { c with token := some (c.token.getD d) }),
+      install := cfg.install.map (fun c => { c with token := some (c.token.getD i) }) }
+
+/-- The variables that let the apps named in a `grant` reach the admin API. -/
+def grants (cfg : ServeCfg) : List (String × List (String × String)) :=
+  let url := s!"http://127.0.0.1:{(cfg.admin.map (fun a => a.port)).getD 0}"
+  let give := fun (names : List String) (var : String) (tok : Option String) => names.map (fun n => (n, [(var, tok.getD "")]))
+  let all := (match cfg.dynamic with
+      | some c => give c.grant "LEECLOUD_DYNAMIC_TOKEN" c.token
+      | none => [])
+    ++ (match cfg.install with
+      | some c => give c.grant "LEECLOUD_INSTALL_TOKEN" c.token
+      | none => [])
+  let names := (all.map (·.1)).eraseDups
+  names.map (fun n => (n, ("LEECLOUD_ADMIN_URL", url) :: ((all.filter (fun p => p.1 == n)).map (·.2)).flatten))
+
+def run (version : String) (cfg : ServeCfg) (dev : Bool) : Co Unit := do
   Fs.mkdirs cfg.stateDir
   let root ← io (Fs.realD cfg.stateDir)
   checkFormat root
+  let cfg ← withTokens cfg root
   let trusted ← Trusted.new cfg.trusted
   let hostJs ← writeRuntime root
   let pid ← io C.pid
@@ -82,7 +126,7 @@ def run (cfg : ServeCfg) (dev : Bool) : Co Unit := do
     bail e
   let ca ← io extraCa
   let net ← nodeHasNet cfg.node
-  let ctx : Ctx := ⟨root, cfg.node, net, hostJs, sockDir, dev, [], cfg.idleTimeout, trusted, ⟨ca, false⟩, none⟩
+  let ctx : Ctx := ⟨root, cfg.node, net, hostJs, sockDir, dev, grants cfg, cfg.idleTimeout, trusted, ⟨ca, false⟩, none⟩
   let reg ← io (Registry.new cfg.domain)
   let queues ← Queues.openAt (root ++ "/queues.sqlite")
   let analytics ← Analytics.openAt (root ++ "/analytics.sqlite")
@@ -100,10 +144,19 @@ def run (cfg : ServeCfg) (dev : Bool) : Co Unit := do
   for e in cfg.apps do
     let name ← appName e
     if slots.any (fun s => s.name == name) then bailMsg s!"應用名稱重複：{name}"
-    let s ← Slot.create e ctx e.path
+    let code ← io (Manifest.codeDir root name e.path)
+    let s ← Slot.create e ctx code
     slots := slots ++ [s]
+  io (reg.reserved.set ((cfg.admin.bind (fun a => a.host)).toList.map String.toLower))
   for s in slots do
     reg.add s .config
+  for j in cfg.natives do
+    let n ← Native.new j
+    reg.addSide n.side
+    let base := (cfg.domain.map (fun d => d.base)).getD "localhost"
+    io (logInfo s!"[native:{n.name}] {n.name}.{base}（127.0.0.1:{n.port}）")
+    spawn (n.supervise stop 1000)
+    spawn (n.healthLoop stop)
   let mut fds : List Nat := []
   for s in slots do
     let a ← io s.get
@@ -121,6 +174,17 @@ def run (cfg : ServeCfg) (dev : Bool) : Co Unit := do
     Background.restart s queues
     let running ← io (IO.mkRef 0)
     spawn (Workflows.loop s running)
+  let lock ← io Lock.new
+  let dep : Deployer := ⟨ctx, reg, queues, cfg.shutdownTimeout, cfg.dynamic, cfg.install, lock⟩
+  dep.loadRuntimeApps
+  match cfg.admin with
+  | some a => do
+    -- not ended with the others: `/health` tells a load balancer to look elsewhere
+    let l ← listenOn a.bind a.port
+    let adm : Admin := ⟨version, dep, queues, analytics, mailer, ai, a.token, stop⟩
+    spawn (serve ⟨false, cfg.compression, quiet, never⟩ l adm.handle)
+    io (logInfo s!"管理埠：http://{a.bind}:{a.port}（/health、/metrics、/apps/<應用>/tail）")
+  | none => pure ()
   match cfg.edge with
   | some port => do
     let l ← listenOn cfg.bind port
@@ -134,6 +198,7 @@ def run (cfg : ServeCfg) (dev : Bool) : Co Unit := do
   io (rt.onStop.set (rt.setStop asked))
   if !(← io asked.isSet.get) then asked.bell.wait
   io (logInfo s!"收到結束訊號：停止接受新請求，最多等 {cfg.shutdownTimeout} 秒讓進行中的請求做完")
+  stop.set
   for l in fds do closeListener l stop
   let now ← io nowMs
   let clean ← drain active (now + cfg.shutdownTimeout * 1000)

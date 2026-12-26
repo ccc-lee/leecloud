@@ -1,0 +1,524 @@
+/-!
+Deploying. Versions live in `<state>/<app>/versions/<id>/`; `versions.json`
+lists them and says which one runs. A new version's Workers are started
+first, then the slot changes hands, and the old ones end a while later, so
+that requests under way finish. Apps can be added while the server runs.
+-/
+
+import Background
+import Registry
+import Tar
+
+/-- At most this many versions are kept, the running one always. -/
+def keptVersions : Nat := 10
+/-- The largest upload, packed. -/
+def maxUpload : Nat := 209715200
+
+/-- One at a time. -/
+structure Lock where
+  held : IO.Ref Bool
+  bell : Bell
+
+def Lock.new : IO Lock := do
+  let h ← IO.mkRef false
+  let b ← Bell.new
+  return ⟨h, b⟩
+
+partial def Lock.take (l : Lock) : Co Unit := do
+  if (← io l.held.get) then
+    l.bell.wait
+    l.take
+  else io (l.held.set true)
+
+def Lock.with_ {α : Type} (l : Lock) (x : Co α) : Co α := do
+  l.take
+  let r ← x.attempt
+  io (l.held.set false)
+  ring l.bell
+  ofRes r
+
+structure Deployer where
+  ctx : Ctx
+  reg : Registry
+  queues : Queues
+  /-- Seconds the old version stays. -/
+  grace : Nat
+  dynamic : Option DynamicCfg
+  install : Option InstallCfg
+  lock : Lock
+
+/-! ## Secrets -/
+
+namespace Secrets
+
+def okName (n : String) : Bool :=
+  match n.data with
+  | [] => false
+  | c :: _ => (isLetter c || c == '_') && n.data.all (fun c => isLetter c || c.isDigit || c == '_') && decide (n.length ≤ 128)
+where isLetter (c : Char) : Bool := ('a' ≤ c && c ≤ 'z') || ('A' ≤ c && c ≤ 'Z')
+
+def file (root app : String) : String := s!"{root}/{app}/secrets.json"
+
+def save (root app : String) (m : List (String × String)) : Co Unit := do
+  let t ← io (J.pretty (.obj ((m.mergeSort (fun a b => decide (a.1 ≤ b.1))).map (fun p => (p.1, .str p.2)))))
+  Fs.writePrivate (file root app) t
+
+def put (root app name value : String) : Co Unit := do
+  if !okName name then bailMsg s!"密鑰名稱只能有英文、數字與 _，而且不能以數字開頭：{name}"
+  if value.byteLen > 65536 then bailMsg "密鑰太長（最多 64 KB）"
+  let m ← io (loadSecrets root app)
+  save root app ((name, value) :: m.filter (fun p => p.1 != name))
+
+/-- Whether there was one. -/
+def delete (root app name : String) : Co Bool := do
+  let m ← io (loadSecrets root app)
+  if !(m.any (fun p => p.1 == name)) then return false
+  save root app (m.filter (fun p => p.1 != name))
+  return true
+
+end Secrets
+
+/-! ## Names and lists -/
+
+/-- Small letters, digits and `-`: the name must do as a part of a domain. -/
+def checkAppName (n : String) : Co Unit := do
+  let ok := !n.isEmpty && decide (n.length ≤ 63) && !(n.startsWith "-")
+    && n.data.all (fun c => ('a' ≤ c && c ≤ 'z') || c.isDigit || c == '-')
+  if !ok then bailMsg s!"應用名稱只能有小寫英文、數字與 -（最多 63 字）：{n}"
+
+/-- Where the apps of a kind that were added while running are listed. -/
+def listFile (root : String) : Kind → String
+  | .dynamic => root ++ "/dynamic.json"
+  | .installed => root ++ "/installed.json"
+  | _ => root ++ "/managed.json"
+
+def readList (root : String) (k : Kind) : IO (List String) := do
+  match ← Fs.read? (listFile root k) with
+  | none => return []
+  | some t => do
+    let j ← J.parseD t
+    return j.items.filterMap J.str?
+
+def updateList (root : String) (k : Kind) (name : String) (present : Bool) : Co Unit := do
+  let old ← io (readList root k)
+  let t ← io (J.pretty (J.strs (old.filter (fun x => x != name) ++ (if present then [name] else []))))
+  Fs.writeAtomic (listFile root k) t 420
+
+namespace Manifest
+
+def file (root app : String) : String := s!"{root}/{app}/versions.json"
+def dir (root app : String) : String := s!"{root}/{app}/versions"
+
+/-- `{current, versions: [{id, created, message, files, bytes}]}`; `current`
+is null while the code of the settings' `path` runs. -/
+def load (root app : String) : IO J := do
+  match ← Fs.read? (file root app) with
+  | none => return .obj [("current", .null), ("versions", .arr [])]
+  | some t => J.parseD t
+
+def save (root app : String) (m : J) : Co Unit := do
+  let t ← io (J.pretty m)
+  Fs.writeAtomic (file root app) t 420
+
+def current (m : J) : Option String := m.getStr? "current"
+def versions (m : J) : List J := (m.at_ "versions").items
+
+/-- The folder to run at the start: the deployed version, else `path`. -/
+def codeDir (root app path : String) : IO String := do
+  let m ← load root app
+  match current m with
+  | none => return path
+  | some id => do
+    let d := dir root app ++ "/" ++ id
+    let is ← Fs.isDir d
+    return if is then d else path
+
+end Manifest
+
+/-! ## What restricted apps may do -/
+
+/-- Bindings that reach other apps or the server's own means are refused to
+code nobody here vouches for, and so are paths out of its folder. -/
+def checkRestricted (dir : String) (w : J) (k : Kind) : Co Unit := do
+  let inst := k == .installed
+  let has := fun (key : String) => !(Wrangler.list w key).isEmpty
+  let bad := [("services", has "services"),
+    ("queues", !inst && (!(Wrangler.producers w).isEmpty || !(Wrangler.consumers w).isEmpty)),
+    ("ai", !inst && !(w.at_ "ai").isNull),
+    ("analytics_engine_datasets", has "analytics_engine_datasets"),
+    ("hyperdrive", has "hyperdrive"),
+    ("workflows", !inst && has "workflows"),
+    ("send_email", !inst && has "send_email")].filterMap (fun p => if p.2 then some p.1 else none)
+  if !bad.isEmpty then
+    bailMsg s!"執行中新增的應用不能使用這些綁定（會碰到其他應用或伺服器的資源）：{"、".intercalate bad}"
+  let root ← io (Fs.realD dir)
+  let paths := (Wrangler.main? w).toList.map (fun p => ("main", p))
+    ++ ((w.at_ "assets").getStr? "directory").toList.map (fun p => ("assets.directory", p))
+    ++ (Wrangler.d1s w).filterMap (fun d => (d.getStr? "migrations_dir").map (fun p => ("d1_databases.migrations_dir", p)))
+  for (what, p) in paths do
+    let inside ← io (do
+      match ← Fs.real? (Path'.join root p) with
+      | some r => return Path'.within root r
+      | none => return !(p.startsWith "/") && !(Path'.climbs p))
+    if !inside then bailMsg s!"{what} 必須在上傳的資料夾裡：{p}"
+
+/-- `s`, failing once it gave more than `max` bytes. -/
+def capped (s : Source) (max : Nat) : IO Source := do
+  let seen ← IO.mkRef 0
+  return ⟨fun b => do
+    let n0 ← io b.len
+    let m ← s.next b
+    let n1 ← io b.len
+    io (seen.add (n1 - n0))
+    let n ← io seen.get
+    if n > max then bail ⟨413, s!"上傳的檔案太大（最多 {max / 1048576} MB）"⟩
+    return m, s.len⟩
+
+/-- Files macOS puts into archives. -/
+def junk (n : String) : Bool := n.startsWith "._" || n == ".DS_Store"
+
+/-- The settings of an app added while running. Its `path` is an empty
+folder: secrets come from `leecloud secret`. -/
+def runtimeEntry (root name : String) (l : Option Limits) (k : Kind) : AppEntry :=
+  let base : AppEntry := { path := s!"{root}/{name}/source", name := some name, d1Migrate := true }
+  let base := match l with
+    | none => base
+    | some l => { base with instances := l.instances, memoryMb := some l.memoryMb, maxBlockMs := l.maxBlockMs, idleTimeout := l.idleTimeout }
+  { base with untrusted := k.restricted, installed := k == .installed }
+
+namespace Deployer
+
+def root (d : Deployer) : String := d.ctx.stateRoot
+
+def slot (d : Deployer) (app : String) : Co Slot := do
+  match ← io (d.reg.find app) with
+  | some s => return s
+  | none => raiseMsg s!"找不到應用 {app}"
+
+/-- Drops the oldest versions above the limit, never the running one. -/
+partial def pruneVersions (dir : String) (cur : Option String) (vs : List J) : IO (List J) := do
+  if vs.length ≤ keptVersions then return vs
+  match vs.find? (fun v => v.getStr? "id" != cur) with
+  | none => return vs
+  | some v => do
+    let id := v.getStr "id"
+    Fs.removeAll (dir ++ "/" ++ id)
+    pruneVersions dir cur (vs.filter (fun x => x.getStr "id" != id))
+
+/-- Unpacks an upload into a new version's folder and checks its settings. -/
+def storeVersion (d : Deployer) (app : String) (env : Option String) (k : Kind) (src : Source) (message : String) : Co J := do
+  let now ← io nowMs
+  let rnd ← io (randomHex 2)
+  let id := s!"{Time.compact now}-{rnd}"
+  let dir := Manifest.dir d.root app
+  let tmp := s!"{dir}/.{id}.tmp"
+  Fs.mkdirs tmp
+  let src ← io (capped src maxUpload)
+  match ← (do
+    let r ← Tar.unpack src true tmp junk (fun _ => pure ())
+    let w ← (Wrangler.load tmp env).context "上傳的版本裡的 wrangler 設定有問題"
+    if k.restricted then checkRestricted tmp w k
+    return r : Co (Nat × Nat)).attempt with
+  | .error e => do
+    io (Fs.removeAll tmp)
+    raise e
+  | .ok (files, bytes) => do
+    Fs.rename tmp (dir ++ "/" ++ id)
+    let v : J := .obj [("id", .str id), ("created", .str (Time.iso now)), ("message", .str message), ("files", J.nat files),
+      ("bytes", J.nat bytes)]
+    let m ← io (Manifest.load d.root app)
+    let vs ← io (pruneVersions dir (Manifest.current m) (Manifest.versions m ++ [v]))
+    Manifest.save d.root app (m.set "versions" (.arr vs))
+    return v
+
+def store (d : Deployer) (app : String) (src : Source) (message : String) : Co J := do
+  let s ← d.slot app
+  let k ← io (d.reg.kind app)
+  d.storeVersion app s.entry.env k src message
+
+/-- Waits until the new processes are up; one that ends has failed. -/
+partial def waitReady (p : Pool) (s : Slot) (deadline : Nat) : Co Unit := do
+  let n ← io p.readyCount
+  if n == p.size then return ()
+  let r ← io p.restarts.get
+  let now ← io nowMs
+  if r > 0 || now > deadline then
+    p.close
+    let ls ← io (s.shared.logs.recent 5)
+    let why := (ls.filter (fun l => l.kind == "error")).map (fun l => l.msg)
+    bailMsg ("新版本的 Worker 起不來。\n" ++ "\n".intercalate why)
+  p.ready.waitMs 100
+  waitReady p s deadline
+
+def awaitUp (a : App) (s : Slot) : Co Unit := do
+  match a.pool with
+  | none => return ()
+  | some p => do
+    let now ← io nowMs
+    waitReady p s (now + 30000)
+
+def stopPool (a : App) : Co Unit := do
+  match a.pool with
+  | some p => p.close
+  | none => return ()
+
+/-- Ends a version that is not used any more. -/
+def retire (a : App) (afterMs : Nat) : Co Unit := do
+  sleepMs afterMs
+  stopPool a
+  match a.pool with
+  | some p => p.join 30
+  | none => pure ()
+  io a.closeDbs
+
+/-- Runs version `id` (`none`: the code of the settings' `path`). A version
+that does not start changes nothing. -/
+def activate (d : Deployer) (app : String) (id : Option String) : Co Unit := do
+  let s ← d.slot app
+  let code ← (match id with
+    | none => pure s.entry.path
+    | some i => do
+      let p := Manifest.dir d.root app ++ "/" ++ i
+      let is ← io (Fs.isDir p)
+      if !is || i.isEmpty || Path'.climbs i then bailMsg s!"找不到版本 {i}"
+      return p : Co String)
+  let k ← io (d.reg.kind app)
+  let new ← App.build s.entry d.ctx code s.name s.shared
+  match ← (do
+    d.reg.checkHosts app (d.reg.hostsFor s new.cfg k.restricted)
+    awaitUp new s).attempt with
+  | .error e => do
+    spawn (retire new 0)
+    raise (e.under "維持原本的版本")
+  | .ok _ => do
+    let old ← io s.get
+    io (s.current.set new)
+    d.reg.refresh s
+    io s.shared.cache.clearEdge
+    Background.restart s d.queues
+    let m ← io (Manifest.load d.root app)
+    Manifest.save d.root app (m.set "current" (J.opt id))
+    io (s.shared.logs.push "system" s!"切換到版本 {id.getD "（設定檔的 path）"}" true)
+    spawn (retire old (d.grace * 1000))
+
+/-- The running version again, after a change of settings or secrets. -/
+def reload (d : Deployer) (app : String) : Co Unit := do
+  let m ← io (Manifest.load d.root app)
+  d.activate app (Manifest.current m)
+
+/-- The version before `cur` in the list. -/
+def before (cur : String) : List J → Option String → Option String
+  | [], _ => none
+  | v :: vs, prev => if v.getStr "id" == cur then prev else before cur vs (v.getStr? "id")
+
+/-- Back to the version before; which one runs then. -/
+def rollback (d : Deployer) (app : String) : Co (Option String) := do
+  let _ ← d.slot app
+  let m ← io (Manifest.load d.root app)
+  match Manifest.current m with
+  | none => raiseMsg "目前跑的是設定檔的 path，沒有可以回退的部署版本"
+  | some c => do
+    let to := before c (Manifest.versions m) none
+    d.activate app to
+    return to
+
+/-! ## Apps added while running -/
+
+def startApp (d : Deployer) (s : Slot) (k : Kind) : Co Unit := do
+  Background.restart s d.queues
+  if !(k == .dynamic) then
+    let running ← io (IO.mkRef 0)
+    spawn (Workflows.loop s running)
+
+def deployExisting (d : Deployer) (name : String) (src : Source) (message : String) : Co J := do
+  let v ← d.store name src message
+  d.activate name (v.getStr? "id")
+  return v
+
+def createApp (d : Deployer) (name : String) (e : AppEntry) (k : Kind) (src : Source) (message : String) : Co J := do
+  let home := d.root ++ "/" ++ name
+  Fs.mkdirs e.path
+  -- data that was there before (an app removed without `--purge`) outlives a failure
+  let had ← io (do
+    let vs ← Fs.isDir (home ++ "/versions")
+    let ns ← Fs.names home
+    return vs || ns.any (fun n => n != "source"))
+  let old ← io (Manifest.load d.root name)
+  match ← (do
+    let v ← d.storeVersion name none k src message
+    let id := v.getStr "id"
+    let s ← Slot.create e d.ctx (Manifest.dir d.root name ++ "/" ++ id)
+    let a ← io s.get
+    match ← (do
+      awaitUp a s
+      d.reg.add s k).attempt with
+    | .ok _ => pure ()
+    | .error e => do
+      stopPool a
+      bail e
+    let m ← io (Manifest.load d.root name)
+    Manifest.save d.root name (m.set "current" (.str id))
+    d.startApp s k
+    updateList d.root k name true
+    io (s.shared.logs.push "system" s!"新增應用，版本 {id}" true)
+    io (logInfo s!"[{name}] 新增應用（{k.text}），版本 {id}")
+    return v : Co J).attempt with
+  | .ok v => return v
+  | .error e => do
+    let there ← io (d.reg.find name)
+    if there.isNone then
+      if had then Manifest.save d.root name old else io (Fs.removeAll home)
+    raise e
+
+/-- With the `[dynamic]` token: adds an app, or deploys to one it added. -/
+def putDynamic (d : Deployer) (name : String) (src : Source) (message : String) : Co (J × Bool) := do
+  match d.dynamic with
+  | none => raiseMsg "leecloud.toml 沒有 [dynamic]，不能在執行中新增應用"
+  | some c => do
+    if !(name.startsWith c.pre) || name.length ≤ c.pre.length then bailMsg s!"應用名稱必須以 {c.pre} 開頭"
+    checkAppName name
+    d.lock.with_ (do
+      match ← io (d.reg.find name) with
+      | some _ => do
+        let k ← io (d.reg.kind name)
+        if !(k == .dynamic) then bailMsg s!"{name} 不是執行中新增的應用，不能用這個 token 覆蓋"
+        let v ← d.deployExisting name src message
+        return (v, false)
+      | none => do
+        let n ← io (d.reg.count .dynamic)
+        if n ≥ c.maxApps then bailMsg s!"執行中新增的應用已經有 {c.maxApps} 個（max_apps）"
+        let v ← d.createApp name (runtimeEntry d.root name (some c.limits) .dynamic) .dynamic src message
+        return (v, true))
+
+def keptForDynamic (d : Deployer) (name : String) : Co Unit := do
+  match d.dynamic with
+  | some c => if name.startsWith c.pre then bailMsg s!"{c.pre} 開頭的名稱保留給 [dynamic] 的應用"
+  | none => return ()
+
+/-- With the `[install]` token: installs an app or updates it. A new one has
+no rights until `setGrants`. -/
+def putInstalled (d : Deployer) (name : String) (src : Source) (message : String) : Co (J × Bool) := do
+  match d.install with
+  | none => raiseMsg "leecloud.toml 沒有 [install]，不能安裝應用"
+  | some c => do
+    checkAppName name
+    d.keptForDynamic name
+    d.lock.with_ (do
+      match ← io (d.reg.find name) with
+      | some _ => do
+        let k ← io (d.reg.kind name)
+        if !(k == .installed) then bailMsg s!"{name} 這個名稱已經是系統的應用，不能用來安裝"
+        let v ← d.deployExisting name src message
+        return (v, false)
+      | none => do
+        let n ← io (d.reg.count .installed)
+        if n ≥ c.maxApps then bailMsg s!"安裝的應用已經有 {c.maxApps} 個（max_apps）"
+        io (Fs.remove s!"{d.root}/{name}/grants.json")
+        let v ← d.createApp name (runtimeEntry d.root name (some c.limits) .installed) .installed src message
+        return (v, true))
+
+/-- With the full token: an app that is not there is added, with every binding. -/
+def putApp (d : Deployer) (name : String) (src : Source) (message : String) : Co (J × Bool) := do
+  checkAppName name
+  match ← io (d.reg.kind name) with
+  | .dynamic => d.putDynamic name src message
+  | .installed => d.putInstalled name src message
+  | _ => d.lock.with_ (do
+    match ← io (d.reg.find name) with
+    | some _ => do
+      let v ← d.deployExisting name src message
+      return (v, false)
+    | none => do
+      d.keptForDynamic name
+      let v ← d.createApp name (runtimeEntry d.root name none .managed) .managed src message
+      return (v, true))
+
+def bindingName (s : String) : Bool := Secrets.okName s
+
+def checkGrant (c : InstallCfg) (g : J) : Co Unit := do
+  let svc := g.getStr "service"
+  if !(c.services.contains svc) then bailMsg s!"不能綁定到 {svc}（不在 [install] services 裡）"
+  if (g.getStr? "entrypoint").isSome then bailMsg "安裝的應用的綁定不能指定 entrypoint"
+
+/-- Changes the rights of an installed app and loads it again. -/
+def setGrants (d : Deployer) (name : String) (g : J) : Co Unit := do
+  match d.install with
+  | none => raiseMsg "leecloud.toml 沒有 [install]，不能安裝應用"
+  | some c => do
+    let k ← io (d.reg.kind name)
+    let s ← io (d.reg.find name)
+    if !(k == .installed) || s.isNone then bailMsg s!"{name} 不是安裝的應用"
+    let gs := (g.at_ "services").items
+    let mut seen : List String := []
+    for x in gs do
+      checkGrant c x
+      let b := x.getStr "binding"
+      if !(bindingName b) || seen.contains b then bailMsg s!"綁定名稱不對或重複：{b}"
+      seen := b :: seen
+    let t ← io (J.pretty g)
+    Fs.writeAtomic s!"{d.root}/{name}/grants.json" t 420
+    d.reload name
+
+/-- Removes an app that was added while running; `purge`: its data too. -/
+def deleteApp (d : Deployer) (name : String) (purge : Bool) : Co Unit := d.lock.with_ (do
+  let s ← d.slot name
+  let k ← io (d.reg.kind name)
+  if k == .config then bailMsg s!"{name} 是 leecloud.toml 裡的應用，請從設定檔移除"
+  let _ ← io (d.reg.remove name)
+  s.stopped.set
+  let bg ← io s.background.get
+  bg.set
+  let a ← io s.get
+  stopPool a
+  io s.shared.logs.flush
+  updateList d.root k name false
+  match a.pool with
+  | some p => p.join 30
+  | none => pure ()
+  if purge then
+    io a.closeDbs
+    io (Fs.removeAll s!"{d.root}/{name}")
+    if k == .installed then d.queues.purgePrefix (name ++ ":")
+  else spawn (retire a 1000)
+  io (logInfo s!"[{name}] 已刪除{if purge then "（含資料）" else ""}"))
+
+/-- Loads one app that was added while an earlier server ran. -/
+def loadOne (d : Deployer) (k : Kind) (name : String) (l : Option Limits) : Co Unit := do
+  let e := runtimeEntry d.root name l k
+  Fs.mkdirs e.path
+  let code ← io (Manifest.codeDir d.root name e.path)
+  if code == e.path then io (logWarn s!"[{name}] 沒有部署過的版本，略過")
+  else do
+    let s ← Slot.create e d.ctx code
+    d.reg.add s k
+    d.startApp s k
+
+def loadRuntimeApps (d : Deployer) : Co Unit := do
+  for k in [Kind.managed, Kind.dynamic, Kind.installed] do
+    let ns ← io (readList d.root k)
+    for name in ns do
+      let l : Option (Option Limits) := match k with
+        | .dynamic => d.dynamic.map (fun c => some c.limits)
+        | .installed => d.install.map (fun c => some c.limits)
+        | _ => some none
+      match l with
+      | none => io (logWarn s!"[{name}] leecloud.toml 沒有 [{if k == .dynamic then "dynamic" else "install"}]，略過")
+      | some l => match ← (d.loadOne k name l).attempt with
+        | .ok _ => pure ()
+        | .error e => io (logError s!"[{name}] 無法載入：{e.msg}")
+
+end Deployer
+
+/-! ## Packing -/
+
+/-- Not for a deployed version: secrets, repositories, build output. -/
+def unpacked (n : String) : Bool :=
+  [".git", ".wrangler", ".leecloud", "target", ".DS_Store", ".env"].contains n || n.startsWith ".dev.vars" || n.startsWith ".env."
+
+/-- An app's folder as a gzipped tar. The caller frees it. -/
+def packApp (dir : String) : Co Buf := do
+  let w ← Tar.create none true
+  let fs ← io (Fs.walk dir "" unpacked)
+  for f in fs do Tar.addFile w f (dir ++ "/" ++ f)
+  Tar.finish w
+  return w.out

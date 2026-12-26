@@ -19,7 +19,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { HTMLRewriter } from './html-rewriter.mjs';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { mkdirSync, rmSync, readFileSync, copyFileSync, readdirSync, existsSync } from 'node:fs';
-import { deflateRawSync, inflateRawSync } from 'node:zlib';
+import { constants as zlib, deflateRawSync, inflateRawSync } from 'node:zlib';
 import { dirname, relative, sep } from 'node:path';
 
 const spec = JSON.parse(process.env.LEECLOUD_SPEC);
@@ -387,7 +387,8 @@ function wsTransport(socket, head, client, deflate = false) {
       else payload = Buffer.from(String(data), 'utf8');
       // permessage-deflate：每則訊息獨立壓縮（no_context_takeover），去掉尾巴的 00 00 ff ff
       if (deflate && payload.length >= 64) {
-        const z = deflateRawSync(payload);
+        // 用 SYNC_FLUSH 收尾：壓縮資料不帶「最後一塊」的記號，有些用戶端看到它就解不開之後的訊息
+        const z = deflateRawSync(payload, { finishFlush: zlib.Z_SYNC_FLUSH });
         const cut = z.length >= 4 && z.subarray(z.length - 4).equals(Buffer.from([0, 0, 0xff, 0xff])) ? z.subarray(0, z.length - 4) : z;
         if (cut.length < payload.length) { frame(op, Buffer.from(cut), true); return; }
       }
