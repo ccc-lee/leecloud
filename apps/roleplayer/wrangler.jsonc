@@ -17,5 +17,5 @@
 	//   AI_MODEL      選填，預設 z-ai/glm-5.3-flash
 	//   ACCESS_CODE   選填，公開部署防濫用，設定後前端要填存取代碼
 	// Cloudflare: npx wrangler secret put AI_API_KEY
-	// leecloud:    scripts/put-secrets.sh roleplayer secret/roleplayer.env（在 leecloud.cc repo）
+	// leecloud:    leecloud secret put roleplayer AI_API_KEY
 }

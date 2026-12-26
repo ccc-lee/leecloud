@@ -61,7 +61,7 @@ const notesApp = (version) => ({
         }
         if (u.pathname === '/api/probe') {
           let readOutside;
-          try { readFileSync(${JSON.stringify(join(ROOT, 'Cargo.toml'))}); readOutside = true; } catch { readOutside = false; }
+          try { readFileSync(${JSON.stringify(join(ROOT, 'lee.toml'))}); readOutside = true; } catch { readOutside = false; }
           return Response.json({
             pid: process.pid,
             // 籠子（[isolation]）裡每個程序都有自己的 pid namespace，pid 可能一樣：另外用一個程序自己的亂數

@@ -8,11 +8,17 @@ import { join, resolve } from 'node:path';
 export const ROOT = resolve(import.meta.dirname, '..', '..');
 export const BIN = process.env.LEECLOUD_BIN || join(ROOT, 'build', 'leecloud');
 
+/// 沒人用的埠。避開系統分給對外連線的範圍（32768 以上），測試檔同時跑時才不會被搶走
 export function freePort() {
   return new Promise((res, rej) => {
-    const s = net.createServer();
-    s.listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => res(port)); });
-    s.on('error', rej);
+    let tries = 0;
+    const next = () => {
+      const port = 12000 + Math.floor(Math.random() * 20000);
+      const s = net.createServer();
+      s.once('error', (e) => (++tries < 50 ? next() : rej(e)));
+      s.listen(port, '0.0.0.0', () => s.close(() => res(port)));
+    };
+    next();
   });
 }
 

@@ -143,7 +143,7 @@
   </div>
 </main>
 <script>
-  // 「所有範例」連到網域首頁（showcase.leecloud.cc → leecloud.cc；showcase.localhost:8700 → portal.localhost:8700）
+  // 「所有範例」連到網域首頁（showcase.example.com → example.com；showcase.localhost:8700 → portal.localhost:8700）
   const parent = location.host.replace(/^showcase\./, '');
   document.getElementById('home').href = `${location.protocol}//${/localhost/.test(parent) ? 'portal.' : ''}${parent}/`;
 

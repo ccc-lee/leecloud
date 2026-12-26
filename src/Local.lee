@@ -1,0 +1,395 @@
+/-!
+Commands on the data of this machine, like `wrangler d1 … --local`: they open
+the SQLite files of the data folder, also while the server runs.
+-/
+
+import App
+import Tar
+import Args
+
+/-- An app named on the command line. -/
+structure Local where
+  dir : String
+  cfg : J
+  /-- Its data. -/
+  state : String
+
+def appOpts : List Opt := [
+  ⟨"env", "", true, "wrangler 設定的環境（env.<名稱>）"⟩,
+  ⟨"state", "", true, "資料存放的資料夾（預設 .leecloud）"⟩]
+
+namespace Local
+
+def need (p : Parsed) (i : Nat) (what : String) : Co String := do
+  match p.rest.get? i with
+  | some s => return s
+  | none => raiseMsg s!"少了 <{what}>（加 --help 看用法）"
+
+def needOpt (p : Parsed) (k : String) : Co String := do
+  match p.get? k with
+  | some s => return s
+  | none => raiseMsg s!"少了 --{k}（加 --help 看用法）"
+
+def open_ (p : Parsed) : Co Local := do
+  let a ← need p 0 "應用資料夾"
+  match ← io (Fs.real? a) with
+  | none => raiseMsg s!"找不到 {a}"
+  | some d => do
+    let w ← Wrangler.load d (p.get? "env")
+    return ⟨d, w, p.getD "state" ".leecloud" ++ "/" ++ (Wrangler.name? w).getD (Path'.name d)⟩
+
+def say (s : String) : Co Unit := io (C.print (s ++ "\n"))
+def tell (s : String) : Co Unit := io (C.eprint (s ++ "\n"))
+
+/-! ## D1 -/
+
+/-- The database by its name or its binding, its file, its migrations. -/
+def d1 (l : Local) (name : String) : Co (Db × String × String) := do
+  match (Wrangler.d1s l.cfg).find? (fun d => d.getStr "binding" == name || Wrangler.dbName d == name) with
+  | none => raiseMsg s!"沒有叫 {name} 的 D1 資料庫"
+  | some d => do
+    let path := s!"{l.state}/d1/{Wrangler.dbName d}.sqlite"
+    let db ← D1.openDb path
+    return (db, path, D1.migrationsDir l.dir d)
+
+def d1Execute (p : Parsed) : Co Unit := do
+  let l ← open_ p
+  let name ← need p 1 "資料庫"
+  let (db, path, _) ← l.d1 name
+  match p.get? "file", p.get? "command" with
+  | some f, _ => do
+    let sql ← Fs.read f
+    let n ← db.script sql
+    say s!"執行了 {n} 句 SQL（{path}）"
+  | none, some sql => do
+    let t ← scoped (fun b => do
+      D1.query db sql [] b
+      io (do
+        let j ← J.parseBufD b
+        j.pretty))
+    say t
+  | none, none => bailMsg "請給 --file 或 --command"
+
+def d1Export (p : Parsed) : Co Unit := do
+  let l ← open_ p
+  let name ← need p 1 "資料庫"
+  let (db, _, _) ← l.d1 name
+  scoped (fun b => do
+    D1.dump db (!(p.has "no-schema")) (!(p.has "no-data")) b
+    match p.get? "output" with
+    | none => io (C.printBuf (u b.h))
+    | some f => do
+      let t ← io b.text
+      Fs.writeBuf f b 420
+      tell s!"已匯出到 {f}（{(t.splitOn "\n").length - 1} 行）")
+
+def d1Import (p : Parsed) : Co Unit := do
+  let l ← open_ p
+  let name ← need p 1 "資料庫"
+  let f ← needOpt p "file"
+  let (db, path, _) ← l.d1 name
+  let sql ← Fs.read f
+  let n ← db.script sql
+  say s!"匯入了 {n} 句 SQL（{path}）"
+
+def d1List (p : Parsed) : Co Unit := do
+  let l ← open_ p
+  let name ← need p 1 "資料庫"
+  let (db, _, dir) ← l.d1 name
+  let ms ← D1.migrations db dir
+  for (n, done) in ms do say s!"{if done then "✓" else "·"} {n}"
+
+def d1Apply (p : Parsed) : Co Unit := do
+  let l ← open_ p
+  let name ← need p 1 "資料庫"
+  let (db, _, dir) ← l.d1 name
+  let done ← D1.migrate db dir
+  if done.isEmpty then say "沒有要套用的 migration"
+  for n in done do say s!"已套用 {n}"
+
+def d1Create (p : Parsed) : Co Unit := do
+  let l ← open_ p
+  let name ← need p 1 "資料庫"
+  let title ← need p 2 "名稱"
+  let (db, _, dir) ← l.d1 name
+  Fs.mkdirs dir
+  let ms ← D1.migrations db dir
+  let no := Time.pad 4 (ms.length + 1)
+  let slug := title.map (fun c => if c.isAlphanum || c.toNat > 127 then c else '_')
+  let f := s!"{dir}/{no}_{slug}.sql"
+  Fs.write f s!"-- Migration number: {no}\n"
+  say f
+
+/-! ## KV -/
+
+def kv (p : Parsed) (l : Local) : Co (Db × String) := do
+  let b ← needOpt p "binding"
+  if !((Wrangler.list l.cfg "kv_namespaces").any (fun k => k.getStr "binding" == b)) then bailMsg s!"沒有叫 {b} 的 KV 綁定"
+  let d ← Kv.openDb (l.state ++ "/kv.sqlite")
+  return (d, b)
+
+def kvPut (p : Parsed) : Co Unit := do
+  let l ← open_ p
+  let key ← need p 1 "key"
+  let (d, ns) ← kv p l
+  let meta_ := p.get? "metadata"
+  match meta_ with
+  | some m => do
+    let _ ← (tryIO (J.parse m)).context "--metadata 要是 JSON"
+    pure ()
+  | none => pure ()
+  let ttl ← p.nat? "ttl"
+  let now ← io nowSecs
+  scoped (fun b => do
+    match p.get? "path", p.rest.get? 2 with
+    | some f, _ => needOk s!"讀不到 {f}" (C.readFile f (u b.h))
+    | none, some v => io (b.put v)
+    | none, none => bailMsg "請給值或 --path"
+    Kv.put d ns key b meta_ (ttl.map (fun t => now + t)))
+
+def kvGet (p : Parsed) : Co Unit := do
+  let l ← open_ p
+  let key ← need p 1 "key"
+  let (d, ns) ← kv p l
+  match ← Kv.get d ns key with
+  | some e => io (C.printBuf (u e.value.h))
+  | none => bailMsg s!"找不到 {key}"
+
+partial def kvPages (d : Db) (ns pre cursor : String) : Co Unit := do
+  let page ← Kv.list d ns pre 1000 cursor
+  for k in (page.at_ "keys").items do say (k.getStr "name")
+  match page.getStr? "cursor" with
+  | some c => kvPages d ns pre c
+  | none => return ()
+
+def kvList (p : Parsed) : Co Unit := do
+  let l ← open_ p
+  let (d, ns) ← kv p l
+  kvPages d ns (p.getD "prefix" "") ""
+
+def kvDelete (p : Parsed) : Co Unit := do
+  let l ← open_ p
+  let key ← need p 1 "key"
+  let (d, ns) ← kv p l
+  Kv.delete d ns key
+
+def b64Of (b : Buf) : IO String := withBuf (fun o => do
+  C.b64Enc (u o.h) (u b.h) (u 0)
+  o.text)
+
+def kvExport (p : Parsed) : Co Unit := do
+  let l ← open_ p
+  let (d, ns) ← kv p l
+  let es ← Kv.exportAll d ns
+  let mut items : List J := []
+  for e in es do
+    let v ← io (b64Of e.value)
+    let m ← io (J.parseOpt e.metadata)
+    let j : J := .obj ([("key", J.str e.key), ("value", J.str v)]
+      ++ (m.map (fun x => ("metadata", x))).toList ++ (e.expiration.map (fun t => ("expiration", J.nat t))).toList)
+    items := j :: items
+  let t ← io (J.pretty (.obj [("binding", .str ns), ("entries", .arr items.reverse)]))
+  match p.get? "output" with
+  | none => say t
+  | some f => do
+    Fs.write f t
+    tell s!"已匯出 {es.length} 筆到 {f}"
+
+def kvImport (p : Parsed) : Co Unit := do
+  let l ← open_ p
+  let (d, ns) ← kv p l
+  let f ← needOpt p "file"
+  let t ← Fs.read f
+  let j ← (tryIO (J.parse t)).context "匯入檔要是 kv export 的 JSON"
+  let now ← io nowSecs
+  let n ← d.tx (do
+    let mut n := 0
+    for e in (j.at_ "entries").items do
+      match e.getStr? "key", e.getStr? "value" with
+      | some k, some v => do
+        let exp := e.getNat? "expiration"
+        if !(exp.any (fun t => decide (t ≤ now))) then
+          let m ← io (if (e.at_ "metadata").isNull then pure none else do
+            let t ← (e.at_ "metadata").text
+            return some t : IO (Option String))
+          scoped (fun b => scoped (fun raw => do
+            io (raw.put v)
+            needOk "value 不是 base64" (C.b64Dec (u b.h) (u raw.h) (u 0) (u 0))
+            Kv.put d ns k b m exp))
+          n := n + 1
+      | _, _ => pure ()
+    return n)
+  say s!"匯入了 {n} 筆"
+
+/-! ## R2 -/
+
+def r2 (l : Local) (bucket : String) : Co R2 := do
+  if !((Wrangler.r2s l.cfg).any (fun b => Wrangler.bucketName b == bucket)) then bailMsg s!"沒有叫 {bucket} 的 R2 bucket"
+  R2.openAt (l.state ++ "/r2")
+
+def splitPath (s : String) : Co (String × String) := do
+  match s.indexOf? "/" with
+  | some i =>
+    if i == 0 || i + 1 ≥ s.length then raiseMsg "路徑要寫成 <bucket>/<key>" else return (s.take i, s.drop (i + 1))
+  | none => raiseMsg "路徑要寫成 <bucket>/<key>"
+
+/-- A file of the disk into a bucket. -/
+def putFile (r : R2) (bucket key path : String) (etag : Option String) (http custom : J) : Co J := do
+  let _ ← io (C.stat path)
+  let size ← io C.statSize
+  let fd ← io (C.openFd path (u 0) (u 0))
+  if fd.val == 0 then
+    let e ← io (cErr s!"讀不到 {path}")
+    bail e
+  let src ← io (fileSource (fd.val - 1) 0 size.val)
+  let tmp ← io r.tmpPath
+  let got ← (receive src tmp).finally (C.fdClose (u (fd.val - 1)))
+  r.commit bucket key tmp got.size (etag.getD got.md5) http custom
+
+def r2Put (p : Parsed) : Co Unit := do
+  let l ← open_ p
+  let path ← need p 1 "bucket/key"
+  let (bucket, key) ← splitPath path
+  let f ← needOpt p "file"
+  let r ← l.r2 bucket
+  let o ← putFile r bucket key f none (.obj [("contentType", .str ((p.get? "content-type").getD (mimeOf f)))]) (.obj [])
+  say s!"{o.getStr "key"} {o.getNat "size" 0} bytes etag {o.getStr "etag"}"
+
+def r2Get (p : Parsed) : Co Unit := do
+  let l ← open_ p
+  let path ← need p 1 "bucket/key"
+  let (bucket, key) ← splitPath path
+  let r ← l.r2 bucket
+  if (← r.head bucket key).isNone then bailMsg s!"找不到 {path}"
+  let f ← io (r.filePath bucket key)
+  match p.get? "file" with
+  | some to => Fs.copy f to
+  | none => scoped (fun b => do
+    needOk s!"讀不到 {path}" (C.readFile f (u b.h))
+    io (C.printBuf (u b.h)))
+
+def r2Delete (p : Parsed) : Co Unit := do
+  let l ← open_ p
+  let path ← need p 1 "bucket/key"
+  let (bucket, key) ← splitPath path
+  let r ← l.r2 bucket
+  r.delete1 bucket key
+
+/-- Every object of a bucket. -/
+partial def allObjects (r : R2) (bucket pre cursor : String) (acc : List J) : Co (List J) := do
+  let page ← r.list bucket pre 1000 cursor ""
+  let acc := (page.at_ "objects").items.reverse ++ acc
+  match page.getStr? "cursor" with
+  | some c => allObjects r bucket pre c acc
+  | none => return acc.reverse
+
+def r2List (p : Parsed) : Co Unit := do
+  let l ← open_ p
+  let bucket ← need p 1 "bucket"
+  let r ← l.r2 bucket
+  let os ← allObjects r bucket (p.getD "prefix" "") "" []
+  for o in os do
+    let n := toString (o.getNat "size" 0)
+    say s!"{String.replicate (12 - n.length) ' '}{n}  {o.getStr "key"}"
+
+def r2Export (p : Parsed) : Co Unit := do
+  let l ← open_ p
+  let bucket ← need p 1 "bucket"
+  let f ← needOpt p "output"
+  let r ← l.r2 bucket
+  let os ← allObjects r bucket "" "" []
+  let w ← Tar.create (some f) false
+  let m ← io (J.pretty (.obj [("bucket", .str bucket), ("objects", .arr os)]))
+  Tar.addText w "manifest.json" m
+  let mut i := 0
+  for o in os do
+    let path ← io (r.filePath bucket (o.getStr "key"))
+    (Tar.addFile w s!"objects/{i}" path).context s!"讀不到物件 {o.getStr "key"}"
+    i := i + 1
+  Tar.finish w
+  io w.out.free
+  tell s!"已匯出 {os.length} 個物件到 {f}"
+
+def fromFile {α : Type} (path : String) (f : Source → Co α) : Co α := do
+  let _ ← io (C.stat path)
+  let size ← io C.statSize
+  let fd ← io (C.openFd path (u 0) (u 0))
+  if fd.val == 0 then
+    let e ← io (cErr s!"讀不到 {path}")
+    bail e
+  let src ← io (fileSource (fd.val - 1) 0 size.val)
+  (f src).finally (C.fdClose (u (fd.val - 1)))
+
+def r2Import (p : Parsed) : Co Unit := do
+  let l ← open_ p
+  let bucket ← need p 1 "bucket"
+  let f ← needOpt p "file"
+  let r ← l.r2 bucket
+  let tmp ← io r.tmpPath
+  let dir := tmp ++ ".d"
+  Fs.mkdirs dir
+  let n ← (do
+    let _ ← fromFile f (fun s => Tar.unpack s false dir (fun _ => false) (fun _ => pure ()))
+    let t ← (Fs.read (dir ++ "/manifest.json")).context "匯入檔裡沒有 manifest.json（要是 r2 export 的 tar）"
+    let m ← (tryIO (J.parse t)).context "manifest.json 格式不對"
+    let mut i := 0
+    for o in (m.at_ "objects").items do
+      let _ ← (putFile r bucket (o.getStr "key") s!"{dir}/objects/{i}" (o.getStr? "etag") (R2.asObj (o.at_ "httpMetadata"))
+        (R2.asObj (o.at_ "customMetadata"))).context s!"tar 裡缺少物件 {o.getStr "key"} 的內容"
+      i := i + 1
+    return i : Co Nat).finally (Fs.removeAll dir)
+  say s!"匯入了 {n} 個物件"
+
+/-! ## Backups -/
+
+/-- Written again at each start, handled by the backup itself, or not worth keeping. -/
+def leftOut (withLogs : Bool) (rel name : String) : Bool :=
+  (rel.isEmpty && name == "runtime") || name.endsWith "-wal" || name.endsWith "-shm" || name.endsWith ".tmp" || name == "tmp"
+    || (name == "logs" && !withLogs)
+
+partial def backupDir (w : Tar.Wr) (state tmp : String) (logs : Bool) (dbs files : IO.Ref Nat) (rel : String) : Co Unit := do
+  let es ← io (Fs.list (Path'.join state rel))
+  for (k, n) in es do
+    if !(leftOut logs rel n) then
+      let path := if rel.isEmpty then n else rel ++ "/" ++ n
+      let full := state ++ "/" ++ path
+      if k == "d" then backupDir w state tmp logs dbs files path
+      else if k == "f" && n.endsWith ".sqlite" then
+        needOk s!"無法備份 {full}" (C.dbBackup full tmp)
+        Tar.addFile w path tmp
+        io (Fs.remove tmp)
+        io (dbs.add 1)
+      else if k == "f" then
+        Tar.addFile w path full
+        io (files.add 1)
+
+def backup (p : Parsed) : Co Unit := do
+  let state := p.getD "state" ".leecloud"
+  let out ← needOpt p "out"
+  match ← io (Fs.real? state) with
+  | none => bailMsg s!"找不到 {state}"
+  | some s => do
+    let w ← Tar.create (some out) true
+    let pid ← io C.pid
+    let dbs ← io (IO.mkRef 0)
+    let files ← io (IO.mkRef 0)
+    backupDir w s s!"{out}.{pid.val}.tmp" (p.has "with-logs") dbs files ""
+    Tar.finish w
+    let a ← io dbs.get
+    let b ← io files.get
+    say s!"已備份 {a} 個資料庫、{b} 個檔案到 {out}"
+
+def restore (p : Parsed) : Co Unit := do
+  let f ← need p 0 "備份檔"
+  let state := p.getD "state" ".leecloud"
+  let ns ← io (Fs.names state)
+  if !ns.isEmpty && !(p.has "force") then bailMsg s!"{state} 不是空的；確定要覆蓋請加 --force（請先停掉 leecloud）"
+  Fs.mkdirs state
+  let (n, _) ← fromFile f (fun s => Tar.unpack s true state (fun _ => false) (fun path =>
+    -- an old journal would be played back into the restored file
+    if path.endsWith ".sqlite" then io (do
+      Fs.remove (path ++ "-wal")
+      Fs.remove (path ++ "-shm")) else pure ()))
+  say s!"已還原 {n} 個項目到 {state}"
+
+end Local

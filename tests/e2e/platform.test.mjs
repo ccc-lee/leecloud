@@ -46,7 +46,7 @@ after(() => rc?.stop());
 
 const url = (app, path) => `http://127.0.0.1:${P[app]}${path}`;
 
-test('靜態檔案：由 Rust 直接回應，支援 ETag / 304', async () => {
+test('靜態檔案：由 leecloud 直接回應，支援 ETag / 304', async () => {
   const r = await fetch(url('showcase', '/'));
   assert.equal(r.status, 200);
   assert.match(r.headers.get('content-type'), /text\/html/);
@@ -171,8 +171,8 @@ test('friendbook：貼文、按讚（KV 快取）、留言、追蹤', async () =
   const b = session();
   await a(url('friendbook', '/api/signup'), { method: 'POST', body: JSON.stringify({ email: 'a@a.co', password: 'secret1', name: 'amy' }) });
   await b(url('friendbook', '/api/signup'), { method: 'POST', body: JSON.stringify({ email: 'b@b.co', password: 'secret1', name: 'bob' }) });
-  const post = await a(url('friendbook', '/api/posts'), { method: 'POST', body: JSON.stringify({ text: '你好 #rust' }) });
-  assert.deepEqual(post.body.tags, ['rust']);
+  const post = await a(url('friendbook', '/api/posts'), { method: 'POST', body: JSON.stringify({ text: '你好 #lee' }) });
+  assert.deepEqual(post.body.tags, ['lee']);
   const like = await b(url('friendbook', `/api/posts/${post.body.id}/like`), { method: 'POST' });
   assert.deepEqual(like.body, { liked: true, likes: 1 });
   await a(url('friendbook', `/api/posts/${post.body.id}/comments`), { method: 'POST', body: JSON.stringify({ text: '讚' }) });

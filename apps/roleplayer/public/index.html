@@ -251,7 +251,7 @@ async function send(text) {
 const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
 let recog = null, listening = false;
 $("#mic").onclick = async () => {
-  if (!SR) { setStatus("這個瀏覽器不支援語音辨識，請用 Chrome 開 roleplayer.leecloud.cc，或先打字"); return; }
+  if (!SR) { setStatus("這個瀏覽器不支援語音辨識，請用 Chrome 開這個網頁，或先打字"); return; }
   if (listening) { recog.stop(); return; }
   stopSpeaking();
   setStatus("要求麥克風權限中…");
@@ -836,7 +836,7 @@ pumpSpeech = async function() {
 };
 
 if (!localStorage.getItem("roleplayer-age-ok")) document.querySelector("#age-gate").showModal();
-document.querySelector("#age-leave").onclick = () => { location.href = "https://leecloud.cc/"; };
+document.querySelector("#age-leave").onclick = () => { location.href = "about:blank"; };
 document.querySelector("#age-ok").onclick = () => { localStorage.setItem("roleplayer-age-ok", "1"); document.querySelector("#age-gate").close(); };
 </script>
 </body>

@@ -1,4 +1,4 @@
-// examples/、apps/、sites/ 的每個應用都在同一個 leecloud 上跑，逐一用它們的 API 確認功能
+// examples/ 與 apps/ 的每個應用都在同一個 leecloud 上跑，逐一用它們的 API 確認功能
 // （AI 供應商用本機的假伺服器，不連外）
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
@@ -82,7 +82,6 @@ before(async () => {
   rc = await start({
     toml: `[edge]\nport = ${P.edge}\n[admin]\nport = ${P.admin}\n[dynamic]\ngrant = ["app-builder"]\n`
       + app('examples/portal', 'portal') + app('examples/showcase', 'showcase') + app('examples/hello')
-      + app('sites/ccc') + app('sites/webportal')
       + app('apps/myshop', 'myshop', `env_file = "${ROOT}/apps/myshop/.dev.vars.example"\n${schema}`)
       + app('apps/friendbook', 'friendbook', `env_file = "${ROOT}/apps/friendbook/.dev.vars.example"\n${schema}`)
       + app('examples/chat', 'chat', 'instances = 2')
@@ -107,7 +106,7 @@ test('每個應用的首頁都打得開（自己的埠或閘道的網域）', as
       await f.arrayBuffer();
     }
   }
-  for (const n of ['hello', 'ccc', 'webportal']) assert.equal((await edge(n)).status, 200, n);
+  assert.equal((await edge('hello')).status, 200);
 });
 
 test('showcase：每種綁定', async () => {

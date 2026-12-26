@@ -1144,6 +1144,23 @@ unit_t lc_db_close(u64 h) {
     sqlite3_close_v2(d->db); free(d);
     return 0;
 }
+/* A consistent copy of a database, also while others write to it (the online
+ * backup API). 1 when done. */
+u64 lc_db_backup(const char *from, const char *to) {
+    sqlite3 *a = NULL, *b = NULL; int ok = 0;
+    if (sqlite3_open_v2(from, &a, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK && sqlite3_open(to, &b) == SQLITE_OK) {
+        sqlite3_busy_timeout(a, 5000);
+        sqlite3_backup *k = sqlite3_backup_init(b, "main", a, "main");
+        if (k) {
+            int r;
+            do { r = sqlite3_backup_step(k, 256); if (r == SQLITE_BUSY || r == SQLITE_LOCKED) sqlite3_sleep(20); } while (r == SQLITE_OK || r == SQLITE_BUSY || r == SQLITE_LOCKED);
+            ok = sqlite3_backup_finish(k) == SQLITE_OK && r == SQLITE_DONE;
+        }
+        if (!ok) set_err("%s", sqlite3_errmsg(b));
+    } else set_err("%s", sqlite3_errmsg(b ? b : a));
+    sqlite3_close(b); sqlite3_close(a);
+    return (u64)ok;
+}
 const char *lc_db_err(u64 h) { return sqlite3_errmsg(P(db_t, h)->db); }
 /* A cached statement, ready to bind; give it back with lc_st_done. 0 on error. */
 u64 lc_db_stmt(u64 h, const char *sql) {

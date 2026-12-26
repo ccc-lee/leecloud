@@ -6,6 +6,9 @@ of a Worker runs in Node.js processes.
 
 import Server
 import Args
+import Remote
+import Init
+import Check
 
 def version : String := "0.1.0"
 
@@ -52,17 +55,86 @@ structure Command where
   opts : List Opt
   act : Parsed → Co Unit
 
-def commands : List Command := [
+def o (name short : String) (value : Bool) (help : String) : Opt := ⟨name, short, value, help⟩
+
+def serverCommands : List Command := [
   ⟨"dev", "[應用資料夾]", "開發模式跑一個應用（像 wrangler dev）", devOpts, fun p => do
     let c ← devCfg p
     Server.run version c true⟩,
   ⟨"serve", "[leecloud.toml]", "依 leecloud.toml 同時跑多個應用（正式部署用）", [], fun p => do
     let c ← loadServe (p.arg 0 "leecloud.toml")
-    Server.run version c false⟩]
+    Server.run version c false⟩,
+  ⟨"init", "[資料夾]", "從範本建立新專案（--list 看所有範本）", [
+    o "template" "t" true "範本：hello、typescript、d1、durable-object", o "name" "" true "應用名稱（預設用資料夾名稱）",
+    o "force" "" false "資料夾不是空的也寫入", o "list" "" false "列出所有範本"], Init.create⟩,
+  ⟨"types", "[應用資料夾]", "依 wrangler 設定產生 Env 的 TypeScript 型別", [
+    o "env" "" true "wrangler 設定的環境", o "output" "o" true "輸出檔（預設 <應用>/worker-configuration.d.ts）"], Types.run⟩,
+  ⟨"check", "[leecloud.toml | 應用資料夾]", "檢查設定，不啟動任何東西；有錯誤時以 1 結束", [
+    o "cloudflare" "" false "檢查搬到 Cloudflare 會不會壞"], Check.run⟩]
+
+def dataCommands : List Command := [
+  ⟨"d1 execute", "<應用> <資料庫>", "執行 SQL", appOpts ++ [o "file" "" true "SQL 檔", o "command" "" true "一句 SQL"], Local.d1Execute⟩,
+  ⟨"d1 export", "<應用> <資料庫>", "匯出成 SQL", appOpts ++ [o "output" "o" true "輸出檔", o "no-schema" "" false "只匯出資料",
+    o "no-data" "" false "只匯出結構"], Local.d1Export⟩,
+  ⟨"d1 import", "<應用> <資料庫>", "匯入 SQL 檔", appOpts ++ [o "file" "" true "SQL 檔"], Local.d1Import⟩,
+  ⟨"d1 migrations list", "<應用> <資料庫>", "列出 migrations 與是否已套用", appOpts, Local.d1List⟩,
+  ⟨"d1 migrations apply", "<應用> <資料庫>", "套用還沒套用的 migrations", appOpts, Local.d1Apply⟩,
+  ⟨"d1 migrations create", "<應用> <資料庫> <名稱>", "新增一個空的 migration 檔", appOpts, Local.d1Create⟩,
+  ⟨"kv put", "<應用> <key> [value]", "寫入 KV", appOpts ++ [o "binding" "" true "KV 的綁定名稱", o "path" "" true "值取自檔案",
+    o "ttl" "" true "幾秒後過期", o "metadata" "" true "JSON"], Local.kvPut⟩,
+  ⟨"kv get", "<應用> <key>", "讀出 KV 的值", appOpts ++ [o "binding" "" true "KV 的綁定名稱"], Local.kvGet⟩,
+  ⟨"kv list", "<應用>", "列出 KV 的鍵", appOpts ++ [o "binding" "" true "KV 的綁定名稱", o "prefix" "" true "開頭"], Local.kvList⟩,
+  ⟨"kv delete", "<應用> <key>", "刪除 KV 的鍵", appOpts ++ [o "binding" "" true "KV 的綁定名稱"], Local.kvDelete⟩,
+  ⟨"kv export", "<應用>", "匯出整個 namespace 成 JSON", appOpts ++ [o "binding" "" true "KV 的綁定名稱", o "output" "o" true "輸出檔"], Local.kvExport⟩,
+  ⟨"kv import", "<應用>", "從 export 的 JSON 匯入", appOpts ++ [o "binding" "" true "KV 的綁定名稱", o "file" "" true "JSON 檔"], Local.kvImport⟩,
+  ⟨"r2 object put", "<應用> <bucket>/<key>", "上傳物件", appOpts ++ [o "file" "" true "檔案", o "content-type" "" true "內容類型"], Local.r2Put⟩,
+  ⟨"r2 object get", "<應用> <bucket>/<key>", "讀出物件", appOpts ++ [o "file" "" true "寫到檔案（預設寫到標準輸出）"], Local.r2Get⟩,
+  ⟨"r2 object delete", "<應用> <bucket>/<key>", "刪除物件", appOpts, Local.r2Delete⟩,
+  ⟨"r2 object list", "<應用> <bucket>", "列出物件", appOpts ++ [o "prefix" "" true "開頭"], Local.r2List⟩,
+  ⟨"r2 export", "<應用> <bucket>", "匯出整個 bucket 成 tar", appOpts ++ [o "output" "o" true "輸出檔"], Local.r2Export⟩,
+  ⟨"r2 import", "<應用> <bucket>", "從 export 的 tar 匯入", appOpts ++ [o "file" "" true "tar 檔"], Local.r2Import⟩,
+  ⟨"analytics", "<SQL>", "Analytics Engine 的 SQL 查詢（每個 dataset 是一個 view）", [o "state" "" true "資料存放的資料夾"], fun p => do
+    let sql ← Local.need p 0 "SQL"
+    let a ← Analytics.openAt (p.getD "state" ".leecloud" ++ "/analytics.sqlite")
+    let j ← a.query sql
+    let t ← io (j.at_ "data").pretty
+    Local.say t⟩,
+  ⟨"backup", "", "備份整個資料夾；執行中也可以", [o "state" "" true "資料存放的資料夾", o "out" "o" true "輸出的 tar.gz",
+    o "with-logs" "" false "連 log 檔一起備份"], Local.backup⟩,
+  ⟨"restore", "<備份檔>", "從備份還原（請先停掉 leecloud）", [o "state" "" true "資料存放的資料夾",
+    o "force" "" false "資料夾不是空的也覆蓋"], Local.restore⟩]
+
+def adminCommands : List Command := [
+  ⟨"deploy", "[應用資料夾]", "打包上傳成新版本並啟用（不含 .dev.vars 等密鑰檔）", adminOpts ++ [o "app" "" true "應用名稱（預設用 wrangler 設定的 name）",
+    o "message" "m" true "版本說明", o "no-activate" "" false "只上傳，不啟用"], Remote.deploy⟩,
+  ⟨"delete", "<應用>", "刪除部署時新增的應用", adminOpts ++ [o "purge" "" false "連資料一起刪"], Remote.delete⟩,
+  ⟨"secret put", "<應用> <名稱>", "設定密鑰（值從標準輸入讀）", adminOpts, Remote.secretPut⟩,
+  ⟨"secret list", "<應用>", "列出密鑰的名稱", adminOpts, Remote.secretList⟩,
+  ⟨"secret delete", "<應用> <名稱>", "刪除密鑰", adminOpts, Remote.secretDelete⟩,
+  ⟨"versions", "<應用>", "列出應用的版本（* 是目前的）", adminOpts, Remote.versions⟩,
+  ⟨"rollback", "<應用>", "回到上一個版本", adminOpts ++ [o "to" "" true "指定版本（path = 設定檔的 path）"], Remote.rollback⟩,
+  ⟨"reload", "<應用>", "重新載入應用（改了 wrangler 設定或密鑰之後）", adminOpts, Remote.reload⟩,
+  ⟨"purge", "<應用>", "清閘道快取", adminOpts ++ [o "prefix" "" true "「主機 + 路徑」的開頭，例如 example.com/blog/"], Remote.purge⟩,
+  ⟨"tail", "<應用>", "即時看應用的 log", adminOpts ++ [o "n" "n" true "先印出最近幾筆", o "kind" "" true "只看某一種：console、error、request",
+    o "json" "" false "輸出原始 JSON"], Remote.tail⟩]
+
+def commands : List Command := serverCommands ++ dataCommands ++ adminCommands
+
+/-- The command that the first words name, and what follows them. -/
+def findCommand (args : List String) : Option (Command × List String) :=
+  commands.findSome? (fun c =>
+    let ws := c.name.splitOn " "
+    if args.take ws.length == ws then some (c, args.drop ws.length) else none)
+
+/-- Commands whose first word is `w`, for the help of `leecloud d1`. -/
+def under (w : String) : List Command := commands.filter (fun c => c.name.startsWith (w ++ " "))
+
+def listing (cs : List Command) : String :=
+  String.join (cs.map (fun c => "  " ++ c.name ++ String.replicate (22 - c.name.length) ' ' ++ c.about ++ "\n"))
 
 def help : String :=
   "leecloud " ++ version ++ "：自架的 Cloudflare Workers 平台（Lee + Node.js）\n\n用法：leecloud <指令> [選項]\n\n指令：\n"
-  ++ String.join (commands.map (fun c => "  " ++ c.name ++ String.replicate (14 - c.name.length) ' ' ++ c.about ++ "\n"))
+  ++ listing commands
   ++ "\nleecloud <指令> --help 看每個指令的選項\n"
 
 def runMain (args : List String) : Co Unit := do
@@ -73,10 +145,12 @@ def runMain (args : List String) : Co Unit := do
   | "help" :: _ => io (C.print help)
   | "--version" :: _ => io (C.print s!"leecloud {version}\n")
   | "-V" :: _ => io (C.print s!"leecloud {version}\n")
-  | name :: rest =>
-    match commands.find? (fun c => c.name == name) with
-    | none => bailMsg s!"沒有 {name} 這個指令（leecloud --help 看所有指令）"
-    | some c =>
+  | name :: _ =>
+    match findCommand args with
+    | none =>
+      if (under name).isEmpty then bailMsg s!"沒有 {name} 這個指令（leecloud --help 看所有指令）"
+      else io (C.print (listing (under name)))
+    | some (c, rest) =>
       if rest.contains "--help" || rest.contains "-h" then io (C.print (usage (c.name ++ " " ++ c.args) c.about c.opts))
       else do
         let p ← parseArgs c.opts rest ⟨[], []⟩

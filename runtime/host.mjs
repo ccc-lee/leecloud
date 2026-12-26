@@ -2,7 +2,7 @@
 //
 //   * 載入應用的 main 模組（export default { fetch, queue, scheduled }）
 //   * 建立 env：D1 / KV / R2 / Queues / Durable Objects / Vectorize / Images / AI / 限流 / ASSETS / service，
-//     全部是呼叫 leecloud（Rust）綁定 API 的薄包裝
+//     全部是呼叫 leecloud綁定 API 的薄包裝
 //   * 在 127.0.0.1 的隨機埠聽 HTTP，啟動好後在 stdout 印 `LEECLOUD_READY <port>`
 //
 // 設定由環境變數 LEECLOUD_SPEC（JSON）傳進來。
@@ -1591,7 +1591,7 @@ function buildEnv() {
 
 // ---------- 全域：Cache API、scheduler、Service Worker 語法 ----------
 
-// Cache API：存在 leecloud（Rust）裡，所有 Worker 程序共用
+// Cache API：存在 leecloud裡，所有 Worker 程序共用
 class RemoteCache {
   constructor(name) { this.base = `${B}/cache/${enc(name)}`; }
   #url(req) { return typeof req === 'string' ? new URL(req).href : req.url; }

@@ -1,0 +1,142 @@
+/-!
+`leecloud init` makes a project from a template carried in the executable;
+`leecloud types` writes the TypeScript type of `Env` from the settings.
+-/
+
+import Local
+
+namespace Init
+
+def templates : List (String × String) := [
+  ("hello", "最小的 Worker + 靜態檔案（JavaScript）"),
+  ("typescript", "TypeScript Worker + KV，附 tsconfig 與 leecloud types"),
+  ("d1", "D1 待辦清單：API + migrations + 前端"),
+  ("durable-object", "SQLite 型 Durable Object 的強一致計數器")]
+
+/-- The files of a template: path in the project, content. -/
+def files (t : String) : IO (List (String × String)) := do
+  let pre := "templates/" ++ t ++ "/"
+  let n ← C.embedCount
+  let mut out : List (String × String) := []
+  for i in List.range n.val do
+    let name ← C.embedName (u i)
+    if name.startsWith pre then
+      let c ← withBuf (fun b => do
+        C.embedGet (u i) (u b.h)
+        b.text)
+      out := (name.drop pre.length, c) :: out
+  return out.reverse
+
+/-- wrangler takes small letters, digits and `-`. -/
+def cleanName (s : String) : String :=
+  let t := s.toLower.map (fun c => if ('a' ≤ c && c ≤ 'z') || c.isDigit then c else '-')
+  (t.dropWhile (fun c => c == '-')).dropRightWhile' '-'
+
+def create (p : Parsed) : Co Unit := do
+  if p.has "list" then
+    for (n, d) in templates do Local.say s!"{n}{String.replicate (16 - n.length) ' '} {d}"
+    return ()
+  let dir := p.arg 0 "."
+  let t := p.getD "template" "hello"
+  if (templates.lookup t).isNone then bailMsg s!"沒有叫 {t} 的範本（leecloud init --list 看全部）"
+  let there ← io (Fs.names dir)
+  if !there.isEmpty && !(p.has "force") then bailMsg s!"{dir} 不是空的；要寫進去請加 --force"
+  Fs.mkdirs dir
+  let full ← io (Fs.realD dir)
+  let name := cleanName ((p.get? "name").getD (Path'.name full))
+  let fs ← io (files t)
+  for (rel, text) in fs do
+    let f := dir ++ "/" ++ rel
+    Fs.mkdirs (Path'.parent f)
+    Fs.write f (text.replace "{{name}}" name)
+  if !(← io (Fs.exists_ (dir ++ "/.gitignore"))) then
+    Fs.write (dir ++ "/.gitignore") "node_modules/\n.leecloud/\n.wrangler/\n.dev.vars\n.dev.vars.*\n.env\n"
+  Local.say s!"已用 {t} 範本建立 {name}（{dir}）\n"
+  if t == "typescript" then Local.say s!"  npm install && leecloud types {dir}"
+  Local.say s!"  leecloud dev {dir}{if fs.any (fun f => f.1.startsWith "migrations/") then " --d1-migrate" else ""}"
+
+end Init
+
+namespace Types
+
+def identStart (c : Char) : Bool := ('a' ≤ c && c ≤ 'z') || ('A' ≤ c && c ≤ 'Z') || c == '_' || c == '$'
+
+/-- A property name, in quotes when it is no identifier. -/
+def key (k : String) : IO String := do
+  let ok := match k.data with
+    | [] => false
+    | c :: cs => identStart c && cs.all (fun c => identStart c || c.isDigit)
+  if ok then return k
+  (J.str k).text
+
+/-- The type of a variable: literals, and objects as they are. -/
+partial def valueType (v : J) : IO String := do
+  match v with
+  | .arr xs => do
+    let mut ts : List String := []
+    for x in xs do
+      let t ← valueType x
+      ts := ts ++ [t]
+    return "[" ++ ", ".intercalate ts ++ "]"
+  | .obj kvs => do
+    let mut ts : List String := []
+    for (k, x) in kvs do
+      let n ← key k
+      let t ← valueType x
+      ts := ts ++ [n ++ ": " ++ t]
+    return "{ " ++ "; ".intercalate ts ++ " }"
+  | v => v.text
+
+def relParts : List String → List String → List String
+  | t :: ts, b :: bs => if t == b then relParts ts bs else List.replicate (bs.length + 1) ".." ++ t :: ts
+  | ts, bs => List.replicate bs.length ".." ++ ts
+
+/-- `target` as seen from `base`, both absolute. -/
+def relative (target base : String) : String :=
+  let parts := fun (p : String) => (p.splitOn "/").filter (fun s => !s.isEmpty)
+  "/".intercalate (relParts (parts target) (parts base))
+
+def dropExt (p : String) : String :=
+  [".mts", ".mjs", ".ts", ".js"].foldl (fun (s : String) e => if s.endsWith e then s.take (s.length - e.length) else s) p
+
+def fields (dir outDir : String) (w : J) (secrets : List String) : IO (List (String × String)) := do
+  let ns := fun (k f t : String) => (Wrangler.list w k).map (fun x => (x.getStr f, t))
+  let one := fun (k t : String) => ((w.at_ k).getStr? "binding").toList.map (fun b => (b, t))
+  let main := (Wrangler.main? w).map (fun m =>
+    let r := dropExt (relative (Path'.join dir m) outDir)
+    if r.startsWith "." then r else "./" ++ r)
+  let dos := (Wrangler.durables w).map (fun d => (d.getStr "name", match main with
+    | some m => s!"DurableObjectNamespace<import(\"{m}\").{d.getStr "class_name"}>"
+    | none => "DurableObjectNamespace"))
+  let vars := (w.at_ "vars").fields
+  let mut vs : List (String × String) := []
+  for (k, v) in vars do
+    let t ← valueType v
+    vs := vs ++ [(k, t)]
+  return ns "d1_databases" "binding" "D1Database" ++ ns "kv_namespaces" "binding" "KVNamespace" ++ ns "r2_buckets" "binding" "R2Bucket"
+    ++ (Wrangler.producers w).map (fun q => (q.getStr "binding", "Queue")) ++ dos
+    ++ ns "workflows" "binding" "Workflow" ++ ns "vectorize" "binding" "VectorizeIndex" ++ ns "send_email" "name" "SendEmail"
+    ++ one "images" "ImagesBinding" ++ ns "ratelimits" "name" "RateLimit" ++ ns "services" "binding" "Fetcher"
+    ++ ns "hyperdrive" "binding" "Hyperdrive" ++ ns "analytics_engine_datasets" "binding" "AnalyticsEngineDataset"
+    ++ one "ai" "Ai" ++ one "assets" "Fetcher" ++ vs
+    ++ (secrets.filter (fun s => !(vars.any (fun v => v.1 == s)))).map (fun s => (s, "string"))
+
+def run (p : Parsed) : Co Unit := do
+  let a := p.arg 0 "."
+  let d ← io (Fs.real? a)
+  if d.isNone then bailMsg s!"找不到 {a}"
+  let dir := d.getD a
+  let w ← Wrangler.load dir (p.get? "env")
+  -- only the names of secrets: their values stay where they are
+  let dev ← io (loadDevVars dir (p.get? "env"))
+  let out := p.getD "output" (dir ++ "/worker-configuration.d.ts")
+  let outDir ← io (Fs.realD (Path'.parent out))
+  let fs ← io (fields dir outDir w (dev.map (·.1)))
+  let mut t := "// 由 `leecloud types` 依 wrangler 設定產生，設定改了請重新產生，不要手改。\n// 綁定的型別來自 @cloudflare/workers-types（tsconfig 的 compilerOptions.types）。\n\ninterface Env {\n"
+  for (k, ty) in fs do
+    let n ← io (key k)
+    t := t ++ s!"  {n}: {ty};\n"
+  Fs.write out (t ++ "}\n")
+  Local.say s!"已產生 {out}（{fs.length} 個欄位）"
+
+end Types

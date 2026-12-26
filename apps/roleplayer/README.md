@@ -39,14 +39,11 @@ AI_API_KEY=...
 AI_MODEL=z-ai/glm-5.3-flash
 ```
 
-## 部署到 leecloud（roleplayer.leecloud.cc）
-
-在 leecloud.cc repo 用 upload-site 部署這個資料夾，再設定 secret：
+## 部署到 leecloud
 
 ```bash
-cd /Users/Shared/ccc/project/site/leecloud.cc
-scripts/upload-site.sh /Users/Shared/ccc/project/muse/roleplayer roleplayer
-scripts/put-secrets.sh roleplayer secret/roleplayer.env AI_API_KEY AI_BASE_URL AI_MODEL ACCESS_CODE   # 選填：站方共用 key
+leecloud deploy apps/roleplayer --admin <管理 API>
+leecloud secret put roleplayer AI_API_KEY --admin <管理 API>   # 選填：不設的話，使用者自己填 key
 ```
 
 ## 部署到 Cloudflare

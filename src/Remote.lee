@@ -1,0 +1,181 @@
+/-!
+Commands that talk to a running leecloud through its admin port.
+-/
+
+import Local
+import Deploy
+
+def adminOpts : List Opt := [
+  ⟨"admin", "", true, "管理埠的網址（預設 http://127.0.0.1:8799）"⟩,
+  ⟨"token", "", true, "管理 token（也可以用環境變數 LEECLOUD_ADMIN_TOKEN）"⟩]
+
+namespace Remote
+open Local (need say tell)
+
+def base (p : Parsed) : String := (p.getD "admin" "http://127.0.0.1:8799").dropRightWhile' '/'
+
+def trust : IO Trust := do
+  match ← Fs.env? "LEECLOUD_CA_FILE" with
+  | none => return ⟨"", false⟩
+  | some f => do
+    let t ← Fs.read? f
+    return ⟨t.getD "", false⟩
+
+def headers (p : Parsed) : IO Headers := do
+  let env ← Fs.env? "LEECLOUD_ADMIN_TOKEN"
+  return match p.get? "token", env with
+    | some t, _ => [("authorization", "Bearer " ++ t)]
+    | none, some t => [("authorization", "Bearer " ++ t)]
+    | none, none => []
+
+def open_ (p : Parsed) (m path : String) (hs : Headers) (body : Option Source) : Co (Reply × Conn) := do
+  let t ← io trust
+  let auth ← io (headers p)
+  match ← (fetch t m (base p ++ path) (auth ++ hs) body).attempt with
+  | .ok r => return r
+  | .error e => raiseMsg s!"連不到 {base p}（leecloud 有開管理埠嗎？）：{e.msg}"
+
+/-- A call whose answer is JSON; a failure's message is the error. -/
+def call (p : Parsed) (m path : String) (hs : Headers) (body : Option Source) : Co J := do
+  let (r, c) ← open_ p m path hs body
+  let t ← (r.body.text).attempt
+  c.close
+  let t ← ofRes t
+  let j ← io (J.parseD t)
+  if r.status < 200 || r.status > 299 then bailMsg s!"{r.status} {reason r.status}：{(j.getStr? "error").getD t.trim}"
+  return j
+
+def enc (s : String) : Co String := io (C.pctEnc s "")
+
+def deploy (p : Parsed) : Co Unit := do
+  let d := p.arg 0 "."
+  let dir ← io (Fs.real? d)
+  if dir.isNone then bailMsg s!"找不到 {d}"
+  let dir := dir.getD d
+  let name ← (match p.get? "app" with
+    | some a => pure a
+    | none => do
+      let w ← Wrangler.load dir none
+      match Wrangler.name? w with
+      | some n => pure n
+      | none => raiseMsg "wrangler 設定沒有 name，請用 --app 指定應用名稱" : Co String)
+  let b ← packApp dir
+  let n ← io b.len
+  tell s!"打包 {dir}：{n / 1024}.{n % 1024 * 10 / 1024} KB"
+  let app ← enc name
+  let msg ← enc (p.getD "message" "")
+  let src ← io (bufSource b n)
+  let up := p.has "no-activate"
+  let j ← call p (if up then "POST" else "PUT")
+    (if up then s!"/apps/{app}/versions?activate=false&message={msg}" else s!"/apps/{app}?message={msg}")
+    [("content-type", "application/gzip")] (some src)
+  let id := (j.at_ "version").getStr "id"
+  say (if up then s!"已上傳 {name} 版本 {id}（尚未啟用）"
+    else if j.getBool "created" false then s!"已新增應用 {name}，版本 {id}"
+    else s!"已部署 {name} 版本 {id}")
+  let scheme := if (base p).startsWith "https://" then "https" else "http"
+  for h in j.getStrs "hosts" do say s!"  {scheme}://{h}/"
+
+def delete (p : Parsed) : Co Unit := do
+  let app ← need p 0 "應用"
+  let a ← enc app
+  let purge := p.has "purge"
+  let _ ← call p "DELETE" s!"/apps/{a}?purge={if purge then "true" else "false"}" [] none
+  say s!"已刪除 {app}{if purge then "（含資料）" else "（資料保留在 state 資料夾）"}"
+
+/-- The value comes from standard input, so that no shell history keeps it. -/
+def secretPut (p : Parsed) : Co Unit := do
+  let app ← need p 0 "應用"
+  let name ← need p 1 "名稱"
+  if !(Secrets.okName name) then bailMsg s!"密鑰名稱只能有英文、數字與 _，而且不能以數字開頭：{name}"
+  let tty ← io (C.isatty (u 0))
+  if tty.val == 1 then io (C.eprint s!"輸入 {name} 的值，按 Enter，再按 Ctrl-D：")
+  let v ← io (withBuf (fun b => do
+    C.readStdin (u b.h)
+    b.text))
+  let v := if v.endsWith "\n" then v.take (v.length - 1) else v
+  let v := if v.endsWith "\r" then v.take (v.length - 1) else v
+  if v.isEmpty then bailMsg "值是空的"
+  let a ← enc app
+  let n ← enc name
+  let src ← io (textSource v)
+  let _ ← call p "PUT" s!"/apps/{a}/secrets/{n}" [] (some src)
+  say s!"已設定 {app} 的 {name}（應用已重新載入）"
+
+def secretList (p : Parsed) : Co Unit := do
+  let app ← need p 0 "應用"
+  let a ← enc app
+  let j ← call p "GET" s!"/apps/{a}/secrets" [] none
+  for n in j.getStrs "secrets" do say n
+
+def secretDelete (p : Parsed) : Co Unit := do
+  let app ← need p 0 "應用"
+  let name ← need p 1 "名稱"
+  let a ← enc app
+  let n ← enc name
+  let _ ← call p "DELETE" s!"/apps/{a}/secrets/{n}" [] none
+  say s!"已刪除 {app} 的 {name}（應用已重新載入）"
+
+def versions (p : Parsed) : Co Unit := do
+  let app ← need p 0 "應用"
+  let a ← enc app
+  let j ← call p "GET" s!"/apps/{a}/versions" [] none
+  let cur := j.getStr? "current"
+  if cur.isNone then say "* （設定檔的 path）"
+  for v in (j.at_ "versions").items.reverse do
+    say s!"{if v.getStr? "id" == cur then "*" else " "} {v.getStr "id"}  {(v.getStr "created").take 19}  {v.getNat "files" 0} 個檔案  {v.getStr "message"}"
+
+def rollback (p : Parsed) : Co Unit := do
+  let app ← need p 0 "應用"
+  let a ← enc app
+  let j ← call p "POST" (match p.get? "to" with
+    | some id => s!"/apps/{a}/versions/{id}/activate"
+    | none => s!"/apps/{a}/rollback") [] none
+  say s!"{app} 目前版本：{(j.getStr? "current").getD "（設定檔的 path）"}"
+
+def reload (p : Parsed) : Co Unit := do
+  let app ← need p 0 "應用"
+  let a ← enc app
+  let _ ← call p "POST" s!"/apps/{a}/reload" [] none
+  say s!"已重新載入 {app}"
+
+def purge (p : Parsed) : Co Unit := do
+  let app ← need p 0 "應用"
+  let a ← enc app
+  let q ← enc (p.getD "prefix" "")
+  let j ← call p "POST" s!"/apps/{a}/cache/purge?prefix={q}" [] none
+  say s!"清掉 {j.getNat "purged" 0} 筆"
+
+partial def tailLoop (s : Source) (b : Buf) (kind : Option String) (raw : Bool) : Co Unit := do
+  let more ← s.next b
+  let rec_ ← io (do
+    let t ← b.find? 0 "\n\n"
+    return t.isSome)
+  if rec_ then
+    let t ← io b.text
+    let parts := t.splitOn "\n\n"
+    io b.clear
+    io (b.put (parts.getLastD ""))
+    for ev in parts.dropLast do
+      for l in ev.splitOn "\n" do
+        if l.startsWith "data:" then
+          let v ← io (J.parseD (l.drop 5).trim)
+          if v.isObj && !(kind.any (fun k => v.getStr "kind" != k)) then
+            if raw then
+              let t ← io v.text
+              say t
+            else say s!"{((v.getStr "ts").drop 11).take 12} [{v.getStr "kind"}] {v.getStr "message"}"
+  if more then tailLoop s b kind raw
+
+def tail (p : Parsed) : Co Unit := do
+  let app ← need p 0 "應用"
+  let a ← enc app
+  let n ← p.nat "n" 20
+  let (r, c) ← open_ p "GET" s!"/apps/{a}/tail?n={n}" [] none
+  if r.status != 200 then
+    let t ← r.body.text
+    c.close
+    bailMsg s!"{r.status} {reason r.status}：{t.trim}"
+  scoped (fun b => tailLoop r.body b (p.get? "kind") (p.has "json"))
+
+end Remote
