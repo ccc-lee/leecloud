@@ -329,6 +329,10 @@ def pathsIn (base : String) (j : J) (ks : List String) : J :=
     | some p => j.set k (.str (Path'.join base p))
     | none => j) j
 
+def tlsPaths (base : String) (j : J) : J :=
+  let j := pathsIn base j ["cert", "key"]
+  if (j.at_ "acme").isObj then j.set "acme" (pathsIn base (j.at_ "acme") ["ca_root", "cache_dir"]) else j
+
 def serveOf (base : String) (j : J) : ServeCfg :=
   { stateDir := Path'.join base ((j.getStr? "state_dir").getD ".leecloud"),
     node := (j.getStr? "node").getD "node", bind := (j.getStr? "bind").getD "0.0.0.0",
@@ -345,7 +349,7 @@ def serveOf (base : String) (j : J) : ServeCfg :=
     trusted := if j.has "trusted_proxies" then j.getStrs "trusted_proxies" else ["127.0.0.1", "::1"],
     compression := j.getBool "compression" true, shutdownTimeout := j.getNat "shutdown_timeout" 30,
     idleTimeout := j.getNat? "idle_timeout_secs", apps := (j.at_ "app").items.map (appOf base),
-    aiGateway := j.at_ "ai_gateway", s3 := j.at_ "s3", tls := pathsIn base (j.at_ "tls") ["cert", "key"], replicate := j.at_ "replicate",
+    aiGateway := j.at_ "ai_gateway", s3 := j.at_ "s3", tls := tlsPaths base (j.at_ "tls"), replicate := j.at_ "replicate",
     email := j.at_ "email", ai := j.at_ "ai", isolation := j.at_ "isolation",
     natives := (j.at_ "native").items.map (fun n => match n.getStr? "cwd" with
       | some c => n.set "cwd" (.str (Path'.join base c))
@@ -358,6 +362,8 @@ def serveProblem (j : J) : Option String :=
     ("idle_timeout_secs", "n"), ("app", "T"), ("native", "T")]
   let lim : Shape := [("instances", "n"), ("memory_mb", "n"), ("max_block_ms", "n"), ("idle_timeout_secs", "n")]
   let tab := fun (k : String) (sh : Shape) => if (j.at_ k).isNull then none else sh.check true s!"[{k}] " (j.at_ k)
+  let sub_ := fun (name : String) (j : J) (k : String) (sh : Shape) =>
+    if (j.at_ k).isNull then none else sh.check true s!"[{name}] " (j.at_ k)
   [top.check true "" j,
    tab "edge" [("port", "n!")],
    tab "admin" [("port", "n"), ("bind", "s"), ("token", "s"), ("host", "s")],
@@ -366,6 +372,11 @@ def serveProblem (j : J) : Option String :=
    tab "domain" [("base", "s!"), ("root", "s")],
    tab "s3" [("port", "n!"), ("access_key_id", "s!"), ("secret_access_key", "s!")],
    tab "tls" [("port", "n"), ("cert", "s"), ("key", "s"), ("acme", "t"), ("redirect_http", "b")],
+   sub_ "tls.acme" (j.at_ "tls") "acme" [("domains", "S"), ("email", "S"), ("production", "b"), ("on_demand", "b"), ("directory", "s"),
+     ("ca_root", "s"), ("cache_dir", "s"), ("wildcard", "S"), ("dns", "t")],
+   sub_ "tls.acme.dns" ((j.at_ "tls").at_ "acme") "dns" [("provider", "s!"), ("api_token", "s"), ("api_url", "s"), ("propagation_seconds", "n")],
+   tab "replicate" [("target", "s!"), ("endpoint", "s"), ("region", "s"), ("access_key_id", "s"), ("secret_access_key", "s"),
+     ("interval", "n"), ("keep", "n")],
    (j.at_ "app").items.findSome? (appShape.check true "[[app]] ")].findSome? id
 
 def loadServe (path : String) : Co ServeCfg := do

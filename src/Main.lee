@@ -11,7 +11,7 @@ import Remote
 import Init
 import Check
 
-def version : String := "0.2.0"
+def version : String := "0.3.0"
 
 def devOpts : List Opt := [
   ⟨"port", "", true, "監聽的埠（預設 8787）"⟩,
@@ -128,7 +128,11 @@ def dataCommands : List Command := [
   ⟨"backup", "", "備份整個資料夾；執行中也可以", [o "state" "" true "資料存放的資料夾", o "out" "o" true "輸出的 tar.gz",
     o "with-logs" "" false "連 log 檔一起備份"], Local.backup⟩,
   ⟨"restore", "<備份檔>", "從備份還原（請先停掉 leecloud）", [o "state" "" true "資料存放的資料夾",
-    o "force" "" false "資料夾不是空的也覆蓋"], Local.restore⟩]
+    o "force" "" false "資料夾不是空的也覆蓋"], Local.restore⟩,
+  ⟨"replica status", "", "持續複寫（[replicate]）的遠端有什麼", [o "config" "" true "設定檔（預設 leecloud.toml）"], Replica.status⟩,
+  ⟨"replica restore", "", "從複寫還原（請先停掉 leecloud）", [o "config" "" true "設定檔（預設 leecloud.toml）",
+    o "state" "" true "還原到哪個資料夾（預設用設定檔的）", o "at" "" true "還原到這個時間，例如 2026-11-05T10:00:00Z",
+    o "force" "" false "資料夾不是空的也覆蓋"], Replica.restore⟩]
 
 def adminCommands : List Command := [
   ⟨"deploy", "[應用資料夾]", "打包上傳成新版本並啟用（不含 .dev.vars 等密鑰檔）", adminOpts ++ [o "app" "" true "應用名稱（預設用 wrangler 設定的 name）",
@@ -172,6 +176,7 @@ def runMain (args : List String) : Co Unit := do
   | "--version" :: _ => io (C.print s!"leecloud {version}\n")
   | "-V" :: _ => io (C.print s!"leecloud {version}\n")
   | ["image-job", src, dst] => Images.job src dst
+  | ["snapshot-job", db, out] => Replica.job db out
   | name :: _ =>
     match findCommand args with
     | none =>

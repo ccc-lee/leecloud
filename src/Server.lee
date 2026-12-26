@@ -9,6 +9,7 @@ import Native
 import S3
 import Tls
 import Images
+import Replica
 
 namespace Server
 
@@ -144,10 +145,10 @@ def run (version : String) (cfg : ServeCfg) (dev : Bool) : Co Unit := do
   let hub : Hub := ⟨reg, queues, analytics, mailer, ai, Images.info, Images.transform sockDir⟩
   let never ← io Stop.new
   let quiet ← io (IO.mkRef 0)
-  spawn (serve ⟨0, false, quiet, never⟩ (bfd.val - 1) (bindingsApi hub))
+  spawn (serve ⟨0, noCert, false, quiet, never⟩ (bfd.val - 1) (bindingsApi hub))
   let stop ← io Stop.new
   let active ← io (IO.mkRef 0)
-  let pub : ServerOpts := ⟨0, cfg.compression, active, stop⟩
+  let pub : ServerOpts := ⟨0, noCert, cfg.compression, active, stop⟩
   let mut slots : List Slot := []
   for e in cfg.apps do
     let name ← appName e
@@ -191,15 +192,15 @@ def run (version : String) (cfg : ServeCfg) (dev : Bool) : Co Unit := do
   | some a => do
     -- not ended with the others: `/health` tells a load balancer to look elsewhere
     let l ← listenOn a.bind a.port
-    spawn (serve ⟨0, cfg.compression, quiet, never⟩ l adm.handle)
+    spawn (serve ⟨0, noCert, cfg.compression, quiet, never⟩ l adm.handle)
     io (logInfo s!"管理埠：http://{a.bind}:{a.port}（/health、/metrics、/apps/<應用>/tail）")
   | none => pure ()
   let tlsPort := cfg.tls.getNat "port" 443
   if !cfg.tls.isNull then
-    let certs ← Tls.fromFiles cfg.tls
+    let (certs, want) ← Tls.open_ root ca cfg.tls cfg.domain reg
     let l ← listenOn cfg.bind tlsPort
     fds := fds ++ [l]
-    spawn (serve { pub with tls := certs } l (httpsEntry (cfg.admin.bind (fun a => a.host)) adm.handle (edge reg)))
+    spawn (serve { pub with tls := certs, want := want } l (httpsEntry (cfg.admin.bind (fun a => a.host)) adm.handle (edge reg)))
     io (logInfo s!"HTTPS：https://<網域>:{tlsPort}（依 Host 分派）")
   match cfg.edge with
   | some port => do
@@ -219,6 +220,12 @@ def run (version : String) (cfg : ServeCfg) (dev : Bool) : Co Unit := do
     let s3 : S3 := ⟨cfg.s3.getStr "access_key_id", cfg.s3.getStr "secret_access_key", slots, queues⟩
     spawn (serve pub l s3.handle)
     io (logInfo s!"S3 API：http://{shownHost cfg.bind}:{port}（路徑形式：/<bucket>/<key>）")
+  let copied ← io Stop.new
+  let ending ← io Stop.new
+  if cfg.replicate.isNull then copied.set
+  else
+    let r ← Replica.new root sockDir ctx.trust cfg.replicate
+    spawn (r.run ending copied)
   -- until a signal
   let rt ← theRt
   let asked ← io Stop.new
@@ -245,6 +252,10 @@ def run (version : String) (cfg : ServeCfg) (dev : Bool) : Co Unit := do
     match a.pool with
     | some p => p.join 30
     | none => pure ()
+  -- one more round, with everything written
+  ending.set
+  let _ ← timeout 60000 (do
+    if !(← io copied.isSet.get) then copied.bell.wait : Co Unit)
   io (Fs.removeAll sockDir)
   io (logInfo "已結束")
 

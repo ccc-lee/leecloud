@@ -58,7 +58,31 @@ secret_access_key = "…"
 aws --endpoint-url http://localhost:8780 s3 cp big.iso s3://my-bucket/
 ```
 
-還沒有的：自動申請憑證、作業系統層級的隔離、持續複寫、AI Gateway。
+不想自己準備憑證時，把 `cert`、`key` 換成 `[tls.acme]`，會向 Let's Encrypt 替每個應用的網域申請並續期（使用前請先看過它的服務條款，啟用就代表同意）：
+
+```toml
+[tls.acme]
+email = ["me@example.com"]
+# 萬用字元憑證 *.example.com 用 DNS 驗證，cloudflare 或 linode
+# dns = { provider = "cloudflare", api_token = "…" }
+```
+
+持續把資料送到另一個地方，機器壞了可以還原，也可以還原到某個時間點：
+
+```toml
+[replicate]
+target = "s3://backups/prod"          # 或 "file:///mnt/nas/leecloud"
+endpoint = "https://<帳號>.r2.cloudflarestorage.com"
+access_key_id = "…"
+secret_access_key = "…"
+interval = 10                         # 幾秒檢查一次
+```
+
+```bash
+leecloud replica restore --config leecloud.toml --at 2026-12-01T10:00:00Z
+```
+
+還沒有的：作業系統層級的隔離、AI Gateway。
 
 ## 哪些不是 Lee
 

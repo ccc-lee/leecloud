@@ -1,0 +1,343 @@
+/-!
+Certificates from an ACME authority such as Let's Encrypt (RFC 8555), one per
+host, kept in `<state>/acme`.
+
+* at the start one is asked for every host of the apps, later for a host that
+  someone connects to for the first time (`on_demand`), and only for hosts
+  that belong to an app
+* the authority checks by TLS-ALPN-01, on the HTTPS port itself
+* `*.example.com` is checked by DNS-01, through the DNS provider's API
+* renewed when a third of its life is left, at most 30 days before its end
+-/
+
+import Dns
+import Config
+
+structure Acme where
+  cfg : J
+  dir : String
+  /-- The certificates in use (`C.tlsNew`). -/
+  tls : Nat
+  trust : Trust
+  wildcard : List String
+  dns : Option Dns
+  owns : String → IO Bool
+  /-- Host and the second from which it wants a new certificate. -/
+  due : IO.Ref (List (String × Nat))
+  /-- Hosts being worked on, each with who waits for it. -/
+  busy : IO.Ref (List (String × Bell))
+  /-- Host and the second of its last failure. -/
+  failed : IO.Ref (List (String × Nat))
+  account : IO.Ref (Option (String × String))
+  nonce : IO.Ref String
+
+namespace Acme
+
+/-- How long a host that failed is left alone, not to use up the authority's limits. -/
+def retryAfter : Nat := 600
+
+/-- A host that a public authority may certify. -/
+def issuable (h : String) : IO Bool := do
+  let ip ← C.isIp h
+  return h.contains '.' && !(h.endsWith ".localhost") && !(h.contains '*') && !(h.contains '/') && ip.val == 0
+
+def fileKey (host : String) : String := if host.startsWith "*." then "_wildcard." ++ host.drop 2 else host
+
+def put {α : Type} (l : List (String × α)) (k : String) (v : α) : List (String × α) := (k, v) :: l.filter (fun p => p.1 != k)
+
+/-! ## Certificates in use -/
+
+/-- Starts using a certificate. -/
+def install (a : Acme) (host chain key : String) : Co Unit := do
+  let from_ ← io (C.certTime chain (u 0))
+  let to ← io (C.certTime chain (u 1))
+  let bare := if host.startsWith "*." then [host.drop 2] else []
+  for h in host :: bare do
+    needOk s!"{h} 的憑證" (C.tlsCert (u a.tls) h chain key)
+  io (a.due.modify (fun l => put l host (to.val - Nat.min 2592000 ((to.val - from_.val) / 3))))
+
+def load (a : Acme) : Co Unit := do
+  let d := a.dir ++ "/certs"
+  for f in (← io (Fs.names d)) do
+    if f.endsWith ".crt" then
+      let name := f.dropRight 4
+      let host := if name.startsWith "_wildcard." then "*." ++ name.drop 10 else name
+      match ← (do
+        let c ← Fs.read s!"{d}/{f}"
+        let k ← Fs.read s!"{d}/{name}.key"
+        a.install host c k : Co Unit).attempt with
+      | .ok _ => pure ()
+      | .error e => io (logWarn s!"讀不到 {host} 的憑證：{e.msg}")
+
+/-- The wildcard that covers a host, which is one label below its domain, or the domain. -/
+def coveredBy (a : Acme) (host : String) : Option String :=
+  (a.wildcard.find? (fun b => host == b || (host.endsWith ("." ++ b) && !((host.dropRight (b.length + 1)).contains '.')))).map (fun b => "*." ++ b)
+
+def needs (a : Acme) (host : String) : IO Bool := do
+  let l ← a.due.get
+  let now ← nowSecs
+  return match l.lookup ((a.coveredBy host).getD host) with
+    | some t => now ≥ t
+    | none => true
+
+/-! ## The protocol -/
+
+def jwk (key : String) : IO J := do
+  let x ← C.ecPoint key (u 0)
+  let y ← C.ecPoint key (u 1)
+  return .obj [("crv", .str "P-256"), ("kty", .str "EC"), ("x", .str x), ("y", .str y)]
+
+def b64 (s : String) : IO String := withBuf (fun o => withBuf (fun b => do
+  b.put s
+  C.b64Enc (u o.h) (u b.h) (u 1)
+  o.text))
+
+def ask (a : Acme) (method url : String) (hs : Headers) (body : Option String) : Co (Nat × Headers × String) := do
+  match ← timeout 30000 (fetchText a.trust method url (("user-agent", "leecloud") :: hs) body) with
+  | none => raiseMsg s!"ACME 伺服器沒有回應：{url}"
+  | some r => do
+    let n := Headers.getD r.2.1 "replay-nonce" ""
+    if !n.isEmpty then io (a.nonce.set n)
+    return r
+
+def directory (a : Acme) : Co J := do
+  let url := (a.cfg.getStr? "directory").getD (if a.cfg.getBool "production" true
+    then "https://acme-v02.api.letsencrypt.org/directory" else "https://acme-staging-v02.api.letsencrypt.org/directory")
+  let (st, _, t) ← a.ask "GET" url [] none
+  if st != 200 then bailMsg s!"ACME 目錄 {url}：{st}"
+  let j ← io (J.parseD t)
+  return j
+
+/-- A nonce: the one that came with the last answer, else a new one. -/
+def takeNonce (a : Acme) (dir : J) : Co String := do
+  let n ← io a.nonce.get
+  io (a.nonce.set "")
+  if !n.isEmpty then return n
+  let _ ← a.ask "HEAD" (dir.getStr "newNonce") [] none
+  let n ← io a.nonce.get
+  io (a.nonce.set "")
+  if n.isEmpty then bailMsg "ACME 伺服器沒有給 nonce"
+  return n
+
+/-- A signed request; no payload reads (POST-as-GET). `kid` is the account,
+or empty to send the key itself. -/
+partial def post (a : Acme) (dir : J) (key kid url : String) (payload : Option J) (tries : Nat) : Co (Headers × String) := do
+  let nonce ← a.takeNonce dir
+  let k ← io (jwk key)
+  let head : J := .obj [("alg", .str "ES256"), ("nonce", .str nonce), ("url", .str url), if kid.isEmpty then ("jwk", k) else ("kid", .str kid)]
+  let body ← io (do
+    let p ← b64 (← head.text)
+    let q ← (match payload with
+      | some j => do b64 (← j.text)
+      | none => pure "" : IO String)
+    let s ← C.ecSign key (p ++ "." ++ q)
+    J.text (.obj [("protected", .str p), ("payload", .str q), ("signature", .str s)]))
+  let (st, hs, t) ← a.ask "POST" url [("content-type", "application/jose+json")] (some body)
+  if st < 400 then return (hs, t)
+  else do
+    let e ← io (J.parseD t)
+    if (e.getStr "type").endsWith ":badNonce" && tries > 0 then a.post dir key kid url payload (tries - 1)
+    else raiseMsg s!"{url}：{st} {(e.getStr? "detail").getD (t.take 300)}"
+
+def register (a : Acme) (dir : J) : Co (String × String) := do
+  let f := a.dir ++ "/account.json"
+  let old ← io (Fs.read? f)
+  let old ← io (J.parseD (old.getD ""))
+  let at_ := dir.getStr "newAccount"
+  if (old.getStr? "kid").isSome && old.getStr "server" == at_ then return (old.getStr "key", old.getStr "kid")
+  let key ← io C.ecNew
+  let mail := (a.cfg.getStrs "email").map (fun m => J.str ("mailto:" ++ m))
+  let (hs, _) ← a.post dir key "" at_ (some (.obj ([("termsOfServiceAgreed", .bool true)] ++ (if mail.isEmpty then [] else [("contact", .arr mail)])))) 3
+  let kid := Headers.getD hs "location" ""
+  if kid.isEmpty then bailMsg "ACME 伺服器沒有給帳號的網址"
+  let t ← io (J.text (.obj [("server", .str at_), ("kid", .str kid), ("key", .str key)]))
+  Fs.writePrivate f t
+  return (key, kid)
+
+/-- One order under way. -/
+structure Work where
+  dir : J
+  key : String
+  kid : String
+  /-- The SHA-256 of the account's key. -/
+  thumb : String
+
+def Work.get (w : Work) (a : Acme) (url : String) : Co J := do
+  let (_, t) ← a.post w.dir w.key w.kid url none 3
+  let j ← io (J.parseD t)
+  return j
+
+def begin_ (a : Acme) : Co Work := do
+  let dir ← a.directory
+  let known ← io a.account.get
+  let acc ← (match known with
+    | some x => pure x
+    | none => a.register dir : Co (String × String))
+  io (a.account.set (some acc))
+  let k ← io (jwk acc.1)
+  let t ← io k.text
+  let h ← io (C.sha256Url t)
+  return ⟨dir, acc.1, acc.2, h⟩
+
+/-- Why an authority said no, from the challenges of an authorization. -/
+def whyNot (z : J) : String :=
+  "；".intercalate ((z.at_ "challenges").items.filterMap (fun c => (c.at_ "error").getStr? "detail"))
+
+/-- Waits while the order is `pending` or `processing`. -/
+partial def settle (a : Acme) (w : Work) (url : String) (ms left : Nat) (skip : List String) : Co J := do
+  let o ← w.get a url
+  let s := o.getStr "status"
+  if s == "invalid" then
+    let mut why := ""
+    for z in o.getStrs "authorizations" do
+      let j ← w.get a z
+      why := why ++ whyNot j
+    bailMsg s!"驗證沒有通過：{why}"
+  if !(skip.contains s) then return o
+  else if left < ms then raiseMsg s!"等不到 ACME 伺服器完成（{s}）"
+  else do
+    sleepMs ms
+    a.settle w url (Nat.min 4000 (ms * 2)) (left - ms) skip
+
+/-- Proves control of the hosts and fetches the certificate. `prove` gets each
+pending authorization's identifier, token's key authorization and kind. -/
+def obtain (a : Acme) (hosts : List String) (kind : String) (prove : String → String → Co Unit) (wait : Nat) : Co (String × String) := do
+  let w ← a.begin_
+  let ids := hosts.map (fun h => J.obj [("type", .str "dns"), ("value", .str h)])
+  let (hs, t) ← a.post w.dir w.key w.kid (w.dir.getStr "newOrder") (some (.obj [("identifiers", .arr ids)])) 3
+  let url := Headers.getD hs "location" ""
+  let order ← io (J.parseD t)
+  let mut ready : List String := []
+  for zurl in order.getStrs "authorizations" do
+    let z ← w.get a zurl
+    if z.getStr "status" == "pending" then
+      match (z.at_ "challenges").items.find? (fun c => c.getStr "type" == kind) with
+      | none => bailMsg s!"ACME 伺服器沒有提供 {kind} 驗證"
+      | some c => do
+        prove ((z.at_ "identifier").getStr "value") (c.getStr "token" ++ "." ++ w.thumb)
+        ready := ready ++ [c.getStr "url"]
+  if !ready.isEmpty && wait > 0 then sleepMs (wait * 1000)
+  for c in ready do
+    let _ ← a.post w.dir w.key w.kid c (some (.obj [])) 3
+    pure ()
+  let _ ← a.settle w url 250 90000 ["pending"]
+  let key ← io C.ecNew
+  let csr ← io (C.csr key (",".intercalate (hosts.map (fun h => "DNS:" ++ h))))
+  let _ ← a.post w.dir w.key w.kid (order.getStr "finalize") (some (.obj [("csr", .str csr)])) 3
+  let done ← a.settle w url 250 90000 ["pending", "ready", "processing"]
+  let (_, chain) ← a.post w.dir w.key w.kid (done.getStr "certificate") none 3
+  return (chain, key)
+
+/-- TLS-ALPN-01: the proof is a certificate of its own on the HTTPS port. -/
+def issue (a : Acme) (host : String) : Co (String × String) :=
+  (a.obtain [host] "tls-alpn-01" (fun name auth => do
+    let key ← io C.ecNew
+    let cert ← io (C.proofCert key name auth)
+    needOk "驗證用的憑證" (C.tlsProof (u a.tls) name cert key)) 0).after
+  (io (do
+    let _ ← C.tlsProof (u a.tls) host "" ""
+    pure ()))
+
+/-- DNS-01: TXT records, taken away when it is over. -/
+def issueWild (a : Acme) (wild : String) : Co (String × String) := do
+  match a.dns with
+  | none => raiseMsg "萬用字元憑證需要 [tls.acme] dns"
+  | some d => do
+    let made ← io (IO.mkRef ([] : List DnsRecord))
+    (a.obtain [wild, wild.drop 2] "dns-01" (fun name auth => do
+      let v ← io (C.sha256Url auth)
+      let r ← d.create ("_acme-challenge." ++ name) v
+      io (made.modify (fun l => r :: l))) d.wait).after (do
+      for r in (← io made.get) do
+        match ← (d.delete r).attempt with
+        | .ok _ => pure ()
+        | .error e => io (logWarn s!"ACME：刪除 TXT 記錄失敗：{e.msg}"))
+
+def save (a : Acme) (host chain key : String) : Co Unit := do
+  let f := s!"{a.dir}/certs/{fileKey host}"
+  Fs.writePrivate (f ++ ".key") key
+  Fs.write (f ++ ".crt") chain
+  a.install host chain key
+
+/-! ## When -/
+
+def allowed (a : Acme) (host : String) : IO Bool := do
+  let ok ← issuable host
+  let own ← a.owns host
+  return ok && (own || ((a.cfg.getStrs "domains").map String.toLower).contains host)
+
+/-- One at a time per host; who comes second waits for the first. -/
+def alone (a : Acme) (host : String) (x : Co Unit) : Co Unit := do
+  let l ← io a.busy.get
+  match l.lookup host with
+  | some b => b.wait
+  | none => do
+    let b ← io Bell.new
+    io (a.busy.modify (fun l => (host, b) :: l))
+    x.after (do
+      io (a.busy.modify (fun l => l.filter (fun p => p.1 != host)))
+      ring b)
+
+/-- Makes sure that a host has a certificate that will last a while. -/
+def ensure (a : Acme) (h : String) : Co Unit := do
+  let ok ← io (a.allowed h)
+  let host := (a.coveredBy h).getD h
+  if (a.coveredBy h).isNone && !(h.startsWith "*.") && !ok then bailMsg s!"{h} 不屬於任何應用，不申請憑證"
+  a.alone host (do
+    let need ← io (a.needs host)
+    let last ← io a.failed.get
+    let now ← io nowSecs
+    let again := (last.lookup host).getD 0 + retryAfter
+    if need then
+      if now < again then bailMsg s!"{host} 剛申請失敗，{again - now} 秒後再試"
+      match ← (do
+        let (chain, key) ← (if host.startsWith "*." then a.issueWild host else a.issue host)
+        a.save host chain key : Co Unit).attempt with
+      | .ok _ => io (logInfo s!"ACME：{host} 的憑證已申請")
+      | .error e => do
+        io (a.failed.modify (fun l => put l host now))
+        io (logError s!"ACME：{host} 申請失敗：{e.msg}"))
+
+/-- Asks for what is missing or about to end, twice a day. -/
+partial def loop (a : Acme) (hosts : IO (List String)) : Co Unit := do
+  let mine ← io hosts
+  let due ← io a.due.get
+  -- the wildcards first: the hosts they cover need none of their own
+  let all := a.wildcard.map (fun w => "*." ++ w) ++ mine ++ (a.cfg.getStrs "domains").map String.toLower ++ due.map (·.1)
+  for h in all.eraseDups do
+    let wild := h.startsWith "*."
+    let ok ← io (a.allowed h)
+    let need ← io (a.needs h)
+    if need && (if wild then a.wildcard.contains (h.drop 2) else ok && (a.coveredBy h).isNone) then
+      let _ ← (a.ensure h).attempt
+      pure ()
+  sleepMs 43200000
+  a.loop hosts
+
+def new (root ca : String) (j : J) (domain : Option DomainCfg) (owns : String → IO Bool) : Co Acme := do
+  let dir := (j.getStr? "cache_dir").getD (root ++ "/acme")
+  Fs.mkdirs (dir ++ "/certs")
+  let extra ← (match j.getStr? "ca_root" with
+    | some f => Fs.read f
+    | none => pure "" : Co String)
+  let trust : Trust := ⟨ca ++ "\n" ++ extra, false⟩
+  let dns ← (if (j.at_ "dns").isObj then do
+      let d ← Dns.new trust (j.at_ "dns")
+      pure (some d)
+    else pure none : Co (Option Dns))
+  let asked := j.getStrs "wildcard"
+  if !asked.isEmpty && dns.isNone then bailMsg "[tls.acme] wildcard 需要 dns（DNS 供應商的 API）"
+  let wild := if asked.isEmpty && dns.isSome then (domain.map (fun d => d.base)).toList else asked
+  let wild := wild.map (fun w => (if w.startsWith "*." then w.drop 2 else w).toLower)
+  let t ← io C.tlsNew
+  io (C.tlsAsk t (u (if j.getBool "on_demand" true then 1 else 0)))
+  let r1 ← io (IO.mkRef [])
+  let r2 ← io (IO.mkRef [])
+  let r3 ← io (IO.mkRef [])
+  let r4 ← io (IO.mkRef none)
+  let r5 ← io (IO.mkRef "")
+  let a : Acme := ⟨j, dir, t.val, trust, wild, dns, owns, r1, r2, r3, r4, r5⟩
+  a.load
+  return a
+
+end Acme

@@ -101,3 +101,34 @@ test('複寫到 S3（另一台 leecloud 的 S3 API）並還原', async () => {
     await store.stop();
   }
 });
+
+test('遠端暫時連不到會補送，本機刪掉的檔案遠端也刪', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lc-repout-'));
+  const [s3Port, storePort, port] = [await freePort(), await freePort(), await freePort()];
+  const storeCfg = join(dir, 'store.toml');
+  writeFileSync(storeCfg, `state_dir = "${join(dir, 'store')}"\n[s3]\nport = ${s3Port}\naccess_key_id = "rep"\nsecret_access_key = "replication-secret-123"\n[[app]]\npath = "${ROOT}/examples/showcase"\nport = ${storePort}\n`);
+  const up = () => start({ args: ['serve', storeCfg], ready: `http://127.0.0.1:${storePort}/` });
+  const cfg = config(dir, port, join(dir, 'a'), `[replicate]\ntarget = "s3://showcase-files/b"\nendpoint = "http://127.0.0.1:${s3Port}"\naccess_key_id = "rep"\nsecret_access_key = "replication-secret-123"\ninterval = 1\n`);
+  const u = `http://127.0.0.1:${port}`;
+  const files = () => leecloud('replica', 'status', '--config', cfg).match(/其他檔案 (\d+) 個/)[1];
+  let store = await up();
+  const rc = await start({ args: ['serve', cfg], ready: `${u}/` });
+  try {
+    await fetch(`${u}/api/r2?key=one`, { method: 'PUT', body: '1' });
+    await sleep(2500);
+    const n = Number(files());
+    await store.stop();
+    await fetch(`${u}/api/r2?key=two`, { method: 'PUT', body: '2' });
+    await sleep(1500);
+    assert.match(rc.log(), /複寫失敗/);
+    store = await up();
+    await sleep(2500);
+    assert.equal(Number(files()), n + 1);
+    leecloud('r2', 'object', 'delete', join(ROOT, 'examples/showcase'), 'showcase-files/one', '--state', join(dir, 'a'));
+    await sleep(2500);
+    assert.equal(Number(files()), n);
+  } finally {
+    await rc.stop();
+    await store.stop();
+  }
+});

@@ -3,6 +3,7 @@ The HTTPS entrance: certificates, and sending plain HTTP there.
 -/
 
 import Registry
+import Acme
 
 namespace Tls
 
@@ -16,6 +17,18 @@ def fromFiles (j : J) : Co Nat := do
     needOk s!"憑證 {c} 或私鑰 {k} 不對" (C.tlsCert t "" cert key)
     return t.val
   | _, _ => raiseMsg "[tls] 要設定 cert + key，或 acme（二選一）"
+
+/-- The certificates of `[tls]`, and what gets one for a host without. -/
+def open_ (root ca : String) (j : J) (domain : Option DomainCfg) (g : Registry) : Co (Nat × (String → Co Unit)) := do
+  let own := (j.getStr? "cert").isSome || (j.getStr? "key").isSome
+  if own == (j.at_ "acme").isObj then bailMsg "[tls] 要設定 cert + key，或 acme（二選一）"
+  if own then
+    let t ← fromFiles j
+    return (t, noCert)
+  else do
+    let a ← Acme.new root ca (j.at_ "acme") domain g.owns
+    spawn (a.loop g.allHosts)
+    return (a.tls, a.ensure)
 
 /-- Answers every request with its address on HTTPS. -/
 def redirect (port : Nat) (req : Req) : Co Resp := do

@@ -1,18 +1,33 @@
-// 自動憑證：用 Let's Encrypt 官方的測試伺服器 Pebble 跑完整的 ACME 流程。
-// 需要 pebble 與 pebble-challtestsrv：設 PEBBLE_BIN=<放這兩個執行檔的資料夾>，沒設就跳過。
+// 自動憑證：跑完整的 ACME 流程。預設用 acme-server.mjs（會檢查簽章與驗證內容的測試伺服器）；
+// 設 PEBBLE_BIN=<放 pebble 與 pebble-challtestsrv 的資料夾> 時改用 Let's Encrypt 官方的測試伺服器 Pebble。
 //   https://github.com/letsencrypt/pebble/releases
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import https from 'node:https';
 import { spawn, execFileSync } from 'node:child_process';
-import { mkdtempSync, writeFileSync, mkdirSync, existsSync, readFileSync, readdirSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, mkdirSync, existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { start, freePort, sleep } from './helpers.mjs';
+import { acmeServer } from './acme-server.mjs';
 
 const PEBBLE = process.env.PEBBLE_BIN;
-const skip = !PEBBLE && '沒有設 PEBBLE_BIN';
+
+async function authority(tlsPort) {
+  if (PEBBLE) return pebble(tlsPort);
+  const s = await acmeServer(tlsPort);
+  const name = (h) => h.replace(/\.$/, '');
+  return {
+    ...s,
+    acmeToml: s.toml,
+    root: async () => s.root,
+    dns: async (path, { host, value }) => {
+      if (path === '/set-txt') s.txt.push({ name: name(host), value });
+      else s.txt.splice(0, s.txt.length, ...s.txt.filter((t) => t.name !== name(host)));
+    },
+  };
+}
 
 function fetchText(url, { ca, servername, host } = {}) {
   const u = new URL(url);
@@ -69,10 +84,10 @@ function helloApp(dir) {
   return app;
 }
 
-test('ACME：啟動時替網域申請、on-demand、只發給屬於應用的網域', { skip }, async () => {
+test('ACME：啟動時替網域申請、on-demand、只發給屬於應用的網域', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'rc-acme-'));
   const [httpsPort, edgePort, adminPort] = await Promise.all(Array.from({ length: 3 }, freePort));
-  const p = await pebble(httpsPort);
+  const p = await authority(httpsPort);
   let rc;
   try {
     const app = helloApp(dir);
@@ -86,7 +101,7 @@ test('ACME：啟動時替網域申請、on-demand、只發給屬於應用的網�
     const certFile = join(rc.state, 'acme', 'certs', 'hello.example.test.crt');
     for (let i = 0; i < 100 && !existsSync(certFile); i++) await sleep(200);
     assert.ok(existsSync(certFile), `沒有申請到憑證\n${rc.log()}`);
-    // 用 Pebble 的根憑證驗證整條鏈（HTTP/2 也要能依網域分派）
+    // 用 Pebble 的根憑證驗證整條鏈
     const root = await p.root();
     const r = await fetchText(`https://127.0.0.1:${httpsPort}/`, { ca: root, servername: 'hello.example.test', host: 'hello.example.test' });
     assert.equal(r.body, 'hi hello.example.test https:');
@@ -163,10 +178,10 @@ function mockDns(provider, p) {
 }
 
 for (const provider of ['cloudflare', 'linode']) {
-  test(`萬用字元憑證（DNS-01，${provider}）：涵蓋所有子網域，不再個別申請`, { skip }, async () => {
+  test(`萬用字元憑證（DNS-01，${provider}）：涵蓋所有子網域，不再個別申請`, async () => {
     const dir = mkdtempSync(join(tmpdir(), 'rc-wild-'));
     const [httpsPort, edgePort] = await Promise.all(Array.from({ length: 2 }, freePort));
-    const p = await pebble(httpsPort);
+    const p = await authority(httpsPort);
     const api = await mockDns(provider, p);
     let rc;
     try {
@@ -198,3 +213,64 @@ for (const provider of ['cloudflare', 'linode']) {
     }
   });
 }
+
+test('憑證重開後沿用，快到期的會續期', { skip: PEBBLE && '只用內建的測試伺服器' }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lc-renew-'));
+  const [httpsPort, edgePort] = await Promise.all([freePort(), freePort()]);
+  const p = await authority(httpsPort);
+  const state = join(dir, 'state');
+  const cfg = join(dir, 'leecloud.toml');
+  writeFileSync(cfg, `state_dir = "${state}"\n[edge]\nport = ${edgePort}\n[domain]\nbase = "example.test"\n[tls]\nport = ${httpsPort}\n[tls.acme]\n${p.acmeToml}[[app]]\npath = "${helloApp(dir)}"\n`);
+  const certs = join(state, 'acme', 'certs');
+  const file = join(certs, 'hello.example.test.crt');
+  // 一張只剩幾天的舊憑證
+  mkdirSync(certs, { recursive: true });
+  const run = (...a) => execFileSync('openssl', a, { cwd: dir, stdio: 'pipe' });
+  const day = (n) => `${new Date(Date.now() + n * 86400000).toISOString().slice(0, 10).replaceAll('-', '')}000000Z`;
+  writeFileSync(join(dir, 'ca.cnf'), '[ca]\ndefault_ca=d\n[d]\ndatabase=index.txt\nnew_certs_dir=.\nserial=serial\ndefault_md=sha256\npolicy=p\nx509_extensions=e\n[p]\ncommonName=supplied\n[e]\nsubjectAltName=DNS:hello.example.test\n');
+  writeFileSync(join(dir, 'index.txt'), '');
+  writeFileSync(join(dir, 'serial'), '01\n');
+  const key = file.replace('.crt', '.key');
+  run('req', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-nodes', '-keyout', key, '-out', 'old.csr', '-subj', '/CN=old');
+  run('ca', '-batch', '-notext', '-config', 'ca.cnf', '-selfsign', '-keyfile', key, '-in', 'old.csr', '-out', file, '-startdate', day(-85), '-enddate', day(5));
+  const before = readFileSync(file, 'utf8');
+  const args = { args: ['serve', cfg], ready: `http://127.0.0.1:${edgePort}/` };
+  let rc = await start(args);
+  try {
+    for (let i = 0; i < 50 && readFileSync(file, 'utf8') === before; i++) await sleep(200);
+    assert.notEqual(readFileSync(file, 'utf8'), before, `沒有續期\n${rc.log()}`);
+    assert.equal(p.seen.orders.length, 1);
+    assert.equal(statSync(file.replace('.crt', '.key')).mode & 0o77, 0, '私鑰只有自己讀得到');
+    await rc.stop();
+    rc = await start(args);
+    const r = await fetchText(`https://127.0.0.1:${httpsPort}/`, { ca: p.root ? await p.root() : undefined, servername: 'hello.example.test', host: 'hello.example.test' });
+    assert.equal(r.body, 'hi hello.example.test https:');
+    await sleep(500);
+    assert.deepEqual([p.seen.orders.length, p.seen.accounts], [1, 1], '重開後不重新申請，帳號也沿用');
+  } finally {
+    await rc.stop();
+    p.stop();
+  }
+});
+
+test('驗證沒過時說明原因，不會一直重試', { skip: PEBBLE && '只用內建的測試伺服器' }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'lc-fail-'));
+  const [httpsPort, edgePort, wrong] = await Promise.all([freePort(), freePort(), freePort()]);
+  const p = await authority(wrong);   // 驗證連到沒有人聽的埠
+  const rc = await start({
+    toml: `[edge]\nport = ${edgePort}\n[domain]\nbase = "example.test"\n[tls]\nport = ${httpsPort}\n[tls.acme]\n${p.acmeToml}[[app]]\npath = "${helloApp(dir)}"\n`,
+    ready: `http://127.0.0.1:${edgePort}/`,
+  });
+  const connect = () => fetchText(`https://127.0.0.1:${httpsPort}/`, { servername: 'hello.example.test', host: 'hello.example.test' });
+  try {
+    for (let i = 0; i < 50 && !/申請失敗/.test(rc.log()); i++) await sleep(100);
+    assert.match(rc.log(), /hello\.example\.test 申請失敗：.*驗證沒有通過.*ECONNREFUSED/);
+    await assert.rejects(connect());
+    await assert.rejects(connect());
+    assert.equal(p.seen.orders.length, 1, '失敗後先等一段時間');
+    assert.equal((await fetch(`http://127.0.0.1:${edgePort}/`)).status, 404, '伺服器還在');
+  } finally {
+    await rc.stop();
+    p.stop();
+  }
+});

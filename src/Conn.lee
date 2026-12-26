@@ -119,11 +119,19 @@ def splice (a b : Conn) : Co Unit := do
   let _ := rt
   if !(← io left.get) then bell.wait
 
+/-- Goes on with the handshake; `want` is asked for the certificate of a host
+that has none. -/
+partial def shake (c : Conn) (want : String → Co Unit) : Co Unit := do
+  let r ← c.drive (C.connHandshake (u c.h))
+  if r == 4 then
+    let host ← io C.sni
+    let _ ← (want host.toLower).attempt
+    c.shake want
+
 /-- The server's side of the TLS handshake. -/
-def acceptTls (c : Conn) (tls : Nat) : Co Unit := do
+def acceptTls (c : Conn) (tls : Nat) (want : String → Co Unit) : Co Unit := do
   let _ ← io (C.connAcceptTls (u c.h) (u tls))
-  let _ ← c.drive (C.connHandshake (u c.h))
-  return ()
+  c.shake want
 
 end Conn
 

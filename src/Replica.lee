@@ -1,0 +1,379 @@
+/-!
+Continuous replication of the data folder (`[replicate]`), to an S3-compatible
+store or to another folder.
+
+* a database that changed is sent as a whole, a compressed snapshot named by
+  its time; the last `keep` stay, so an earlier moment can be restored
+* any other file that changed replaces the one there; a file deleted here is
+  deleted there
+* `manifest.json` lists all of it, so restoring needs no listing
+
+At most the writes since the last round are lost with the machine.
+
+    <prefix>/manifest.json
+    <prefix>/db/<path>/<time>.sqlite.gz
+    <prefix>/files/<path>
+-/
+
+import R2
+import Sign
+import Local
+
+/-- Where the copies go. -/
+inductive Depot where
+  | folder (root : String)
+  | s3 (endpoint host bucket pre region id secret : String) (trust : Trust)
+
+namespace Depot
+
+def of (j : J) (trust : Trust) : Co Depot := do
+  let t := j.getStr "target"
+  if t.startsWith "file://" then return .folder (t.drop 7)
+  else if !(t.startsWith "s3://") then raiseMsg "[replicate] target 要是 s3://bucket/prefix 或 file:///路徑"
+  else
+    let rest := t.drop 5
+    let bucket := rest.takeWhile (fun c => c != '/')
+    let pre := ((rest.drop bucket.length).dropWhile (fun c => c == '/')).dropRightWhile' '/'
+    let region := (j.getStr? "region").getD "auto"
+    let ep := ((j.getStr? "endpoint").getD s!"https://s3.{if region == "auto" then "us-east-1" else region}.amazonaws.com").dropRightWhile' '/'
+    match j.getStr? "access_key_id", j.getStr? "secret_access_key", Url.parse? ep with
+    | some id, some secret, some x => return .s3 ep x.hostHeader bucket pre region id secret trust
+    | _, _, none => raiseMsg s!"[replicate] endpoint 不對：{ep}"
+    | _, _, _ => raiseMsg "[replicate] 缺 access_key_id 或 secret_access_key"
+
+def text : Depot → String
+  | .folder p => p
+  | .s3 ep _ bucket pre _ _ _ _ => s!"{ep}/{bucket}/{pre}"
+
+/-- A signed request to the store; the connection is the caller's to close. -/
+def send (s : Depot) (method key sha : String) (body : Option Source) : Co (Reply × Conn) := do
+  match s with
+  | .folder _ => raiseMsg "這個目的地不是 S3"
+  | .s3 ep host bucket pre region id secret trust => do
+    let b ← io (Sign.enc bucket false)
+    let k ← io (Sign.enc (if pre.isEmpty then key else pre ++ "/" ++ key) true)
+    let path := "/" ++ b ++ "/" ++ k
+    let now ← io nowMs
+    let stamp := ((Time.isoSecs now).replace "-" "").replace ":" ""
+    let scope := [stamp.take 8, region, "s3", "aws4_request"]
+    let hs := [("host", host), ("x-amz-content-sha256", sha), ("x-amz-date", stamp)]
+    let sig ← io (Sign.signature secret scope stamp (Sign.canonical method path "" hs sha))
+    let auth := s!"AWS4-HMAC-SHA256 Credential={id}/{"/".intercalate scope}, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature={sig}"
+    fetch trust method (ep ++ path) (hs ++ [("authorization", auth)]) body
+
+/-- The answer's error, unless it is one of the welcome ones. -/
+def expect (what : String) (r : Reply × Conn) (ok : List Nat) : Co Unit := do
+  if ok.contains r.1.status then r.2.close
+  else
+    let t ← (r.1.body.text).attempt
+    r.2.close
+    bailMsg s!"{what}失敗：{r.1.status} {match t with
+      | .ok s => s.take 400
+      | .error _ => ""}"
+
+def emptySha : String := "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+/-- Sends a file. -/
+def put (s : Depot) (key file : String) : Co Unit := do
+  match s with
+  | .folder root => do
+    let p := root ++ "/" ++ key
+    Fs.mkdirs (Path'.parent p)
+    Fs.copy file (p ++ ".uploading")
+    Fs.rename (p ++ ".uploading") p
+  | _ => Local.fromFile file (fun src => do
+      let r ← s.send "PUT" key "UNSIGNED-PAYLOAD" (some src)
+      expect s!"上傳 {key} " r [200, 201, 204])
+
+def putText (s : Depot) (key text : String) : Co Unit := do
+  match s with
+  | .folder root => do
+    Fs.mkdirs root
+    Fs.writeAtomic (root ++ "/" ++ key) text 384
+  | _ => do
+    let sha ← io (Sign.sha256 text)
+    let src ← io (textSource text)
+    let r ← s.send "PUT" key sha (some src)
+    expect s!"上傳 {key} " r [200, 201, 204]
+
+/-- Hands the content over; `none` when there is no such thing. -/
+def get {α : Type} (s : Depot) (key : String) (f : Source → Co α) : Co (Option α) := do
+  match s with
+  | .folder root => do
+    let there ← io (Fs.isFile (root ++ "/" ++ key))
+    if there then
+      let x ← Local.fromFile (root ++ "/" ++ key) f
+      return some x
+    else return none
+  | _ => do
+    let r ← s.send "GET" key emptySha none
+    if r.1.status == 200 then
+      let x ← (f r.1.body).after r.2.close
+      return some x
+    else
+      expect s!"下載 {key} " r [404]
+      return none
+
+def delete (s : Depot) (key : String) : Co Unit := do
+  match s with
+  | .folder root => io (Fs.remove (root ++ "/" ++ key))
+  | _ => do
+    let r ← s.send "DELETE" key emptySha none
+    expect s!"刪除 {key} " r [200, 204, 404]
+
+end Depot
+
+/-! ## What is there -/
+
+/-- When a file changed (ms) and its size: another pair, another content. -/
+abbrev Print := Nat × Nat
+
+structure Manifest where
+  updated : String
+  /-- Database and the times of its snapshots, oldest first. -/
+  dbs : List (String × List String)
+  files : HashMap String Print
+
+namespace Manifest
+
+def ofJ (j : J) : Manifest :=
+  ⟨j.getStr "updated", (j.at_ "dbs").fields.map (fun p => (p.1, p.2.items.filterMap J.str?)),
+    (j.at_ "files").fields.foldl (fun m p => match p.2.items.map J.nat? with
+      | [some a, some b] => m.insert p.1 (a, b)
+      | _ => m) HashMap.empty⟩
+
+def toJ (m : Manifest) : J :=
+  let fs := m.files.toList.mergeSort (fun a b => decide (a.1 ≤ b.1))
+  .obj [("updated", .str m.updated), ("dbs", .obj (m.dbs.map (fun p => (p.1, .arr (p.2.map J.str))))),
+    ("files", .obj (fs.map (fun p => (p.1, .arr [.nat p.2.1, .nat p.2.2]))))]
+
+def fetch (s : Depot) : Co Manifest := do
+  match ← s.get "manifest.json" Source.json with
+  | none => return ofJ .null
+  | some j => return ofJ j
+
+end Manifest
+
+namespace Replica
+
+/-- A moment as snapshots are named; the names sort by time. -/
+def tag (ms : Nat) : String := s!"{(Time.date ms).replace "-" ""}T{(Time.clock ms).replace ":" ""}{Time.pad 3 (ms % 1000)}Z"
+
+def print (p : String) : IO Print := do
+  let r ← C.stat p
+  if r.val == 0 then return (0, 0)
+  let t ← C.statMtime
+  let n ← C.statSize
+  return (t.val / 1000, n.val)
+
+/-- Not sent: made again at each start, unfinished, or logs. -/
+def skipped (rel name : String) : Bool :=
+  Local.leftOut false rel name || name == "parts" || name.endsWith "-journal"
+
+/-- The files to keep a copy of. -/
+partial def scan (root rel : String) (acc : List (String × Print)) : Co (List (String × Print)) := do
+  yield
+  let mut out := acc
+  let es ← io (Fs.list (Path'.join root rel))
+  for (k, n) in es do
+    if !(skipped rel n) then
+      let r := if rel.isEmpty then n else rel ++ "/" ++ n
+      if k == "d" then
+        let more ← scan root r out
+        out := more
+      else if k == "f" then
+        let (t, z) ← io (print (root ++ "/" ++ r))
+        -- the latest writes of a database are in its log
+        let (t2, z2) ← io (if n.endsWith ".sqlite" then print (root ++ "/" ++ r ++ "-wal") else pure (0, 0))
+        out := (r, (Nat.max t t2, z + z2)) :: out
+  return out
+
+/-- `leecloud snapshot-job <database> <file.gz>`: a consistent copy, compressed.
+In a process of its own, since a large one takes a while. -/
+def job (db out : String) : Co Unit := do
+  let tmp := out ++ ".raw"
+  (do
+    needOk s!"無法備份 {db}" (C.dbBackup db tmp)
+    Local.fromFile tmp (fun src => do
+      let z ← io (C.zipNew (u 1) (u 1))
+      let gz ← io (zipSource src z)
+      let _ ← (receive gz out).finally (C.zipFree z)
+      return ()) : Co Unit).finally (Fs.remove tmp)
+
+end Replica
+
+structure Replica where
+  root : String
+  store : Depot
+  keep : Nat
+  every : Nat
+  tmp : String
+  man : IO.Ref Manifest
+  seen : IO.Ref (HashMap String Print)
+  /-- The manifest there does not say yet what is there. -/
+  dirty : IO.Ref Bool
+
+namespace Replica
+
+def change (r : Replica) (f : Manifest → Manifest) : IO Unit := do
+  r.man.modify f
+  r.dirty.set true
+
+def sendDb (r : Replica) (rel : String) : Co Unit := do
+  let self ← io C.self
+  let out := s!"{r.tmp}/replica.gz"
+  let (st, _, err) ← runCmd (Cmd.of [self, "snapshot-job", r.root ++ "/" ++ rel, out]) ""
+  if st != 0 then bailMsg err.trim
+  let now ← io nowMs
+  let t := tag now
+  (r.store.put s!"db/{rel}/{t}.sqlite.gz" out).finally (Fs.remove out)
+  let m ← io r.man.get
+  let old := (m.dbs.lookup rel).getD []
+  let extra := old.length + 1 - r.keep
+  io (r.change (fun m => { m with dbs := m.dbs.filter (fun p => p.1 != rel) ++ [(rel, old.drop extra ++ [t])] }))
+  for x in old.take extra do r.store.delete s!"db/{rel}/{x}.sqlite.gz"
+
+def sendFile (r : Replica) (rel : String) (fp : Print) : Co Unit := do
+  r.store.put s!"files/{rel}" (r.root ++ "/" ++ rel)
+  io (r.change (fun m => { m with files := m.files.insert rel fp }))
+
+/-- Sends what changed since the last round: how many databases, files, and
+files deleted. -/
+def round (r : Replica) : Co (Nat × Nat × Nat) := do
+  let here ← scan r.root "" []
+  let mut dbs := 0
+  let mut files := 0
+  let mut gone := 0
+  for (rel, fp) in here do
+    let seen ← io r.seen.get
+    if seen.get? rel != some fp then
+      let still ← io (Fs.isFile (r.root ++ "/" ++ rel))
+      if still then
+        if rel.endsWith ".sqlite" then
+          r.sendDb rel
+          dbs := dbs + 1
+        else
+          r.sendFile rel fp
+          files := files + 1
+        io (r.seen.modify (fun m => m.insert rel fp))
+  let names := here.foldl (fun (m : HashMap String Unit) p => m.insert p.1 ()) HashMap.empty
+  let m ← io r.man.get
+  for rel in m.files.keys do
+    if (names.get? rel).isNone then
+      r.store.delete s!"files/{rel}"
+      io (r.change (fun m => { m with files := m.files.erase rel }))
+      io (r.seen.modify (fun m => m.erase rel))
+      gone := gone + 1
+  if (← io r.dirty.get) then
+    let now ← io nowMs
+    io (r.man.modify (fun m => { m with updated := Time.iso now }))
+    let m ← io r.man.get
+    let t ← io m.toJ.text
+    r.store.putText "manifest.json" t
+    io (r.dirty.set false)
+  return (dbs, files, gone)
+
+def tell (r : Replica) : Co Unit := do
+  match ← r.round.attempt with
+  | .ok (d, f, x) => if d + f + x > 0 then io (logInfo s!"複寫：{d} 個資料庫快照、{f} 個檔案、刪除 {x} 個")
+  | .error e => io (logWarn s!"複寫失敗（下一輪再試）：{e.msg}")
+
+/-- Reads the manifest there; tries again while it cannot be reached. -/
+partial def begin_ (r : Replica) (stop : Stop) : Co Bool := do
+  match ← (Manifest.fetch r.store).attempt with
+  | .ok m => do
+    io (r.man.set m)
+    io (r.seen.set m.files)
+    return true
+  | .error e => do
+    io (logError s!"複寫：讀不到遠端的 manifest（一分鐘後再試）：{e.msg}")
+    let ended ← stop.sleep 60000
+    if ended then return false else r.begin_ stop
+
+partial def rounds (r : Replica) (stop : Stop) : Co Unit := do
+  r.tell
+  let ended ← io stop.isSet.get
+  if !ended then
+    let _ ← stop.sleep (r.every * 1000)
+    r.rounds stop
+
+/-- Until `stop`, then once more; rings when that is done. -/
+def run (r : Replica) (stop : Stop) (done : Stop) : Co Unit := do
+  io (logInfo s!"持續複寫到 {r.store.text}（每 {r.every} 秒）")
+  let ok ← r.begin_ stop
+  if ok then r.rounds stop
+  done.set
+
+def new (root tmp : String) (trust : Trust) (j : J) : Co Replica := do
+  let s ← Depot.of j trust
+  let m ← io (IO.mkRef (Manifest.ofJ .null))
+  let seen ← io (IO.mkRef HashMap.empty)
+  let d ← io (IO.mkRef false)
+  return ⟨root, s, Nat.max 1 (j.getNat "keep" 48), Nat.max 1 (j.getNat "interval" 10), tmp, m, seen, d⟩
+
+/-! ## Commands -/
+
+def config (p : Parsed) : Co (ServeCfg × Depot) := do
+  let f := p.getD "config" "leecloud.toml"
+  let c ← loadServe f
+  if c.replicate.isNull then bailMsg s!"{f} 沒有 [replicate]"
+  let ca ← io (Fs.env? "LEECLOUD_CA_FILE")
+  let ca ← io (match ca with
+    | some f => Fs.read? f
+    | none => pure none)
+  let s ← Depot.of c.replicate ⟨ca.getD "", false⟩
+  return (c, s)
+
+def status (p : Parsed) : Co Unit := do
+  let (_, s) ← config p
+  let m ← Manifest.fetch s
+  Local.say s!"{s.text}（最後更新 {if m.updated.isEmpty then "從未" else m.updated}）"
+  for (rel, tags) in m.dbs do
+    Local.say s!"  {rel}：{tags.length} 份快照，最新 {(tags.getLast?).getD "—"}"
+  Local.say s!"  其他檔案 {m.files.size} 個"
+
+def safe (rel : String) : Co Unit := do
+  if rel.startsWith "/" || Path'.climbs rel then bailMsg s!"遠端的 manifest 裡有不安全的路徑：{rel}"
+
+def restoreDb (s : Depot) (state rel t : String) : Co Unit := do
+  let dest := state ++ "/" ++ rel
+  Fs.mkdirs (Path'.parent dest)
+  let got ← s.get s!"db/{rel}/{t}.sqlite.gz" (fun src => do
+    let z ← io (C.zipNew (u 3) (u 0))
+    let raw ← io (zipSource src z)
+    let r ← (receive raw dest).finally (C.zipFree z)
+    return r)
+  if got.isNone then bailMsg s!"遠端少了 {rel} 的快照 {t}"
+  io (Fs.remove (dest ++ "-wal"))
+  io (Fs.remove (dest ++ "-shm"))
+
+def restore (p : Parsed) : Co Unit := do
+  let (c, s) ← config p
+  let state := (p.get? "state").getD c.stateDir
+  let old ← io (Fs.names state)
+  if !old.isEmpty && !(p.has "force") then bailMsg s!"{state} 不是空的；確定要覆蓋請加 --force（請先停掉 leecloud）"
+  let before ← (match p.get? "at" with
+    | none => pure "z"
+    | some a => match Time.parse a with
+      | some ms => pure (tag ms)
+      | none => raiseMsg s!"--at 要是 RFC 3339 時間，例如 2026-11-05T10:00:00Z：{a}" : Co String)
+  let m ← Manifest.fetch s
+  if m.dbs.isEmpty && m.files.size == 0 then bailMsg s!"{s.text} 沒有複寫的資料"
+  Fs.mkdirs state
+  let mut n := 0
+  for (rel, tags) in m.dbs do
+    safe rel
+    match (tags.filter (fun t => decide (t ≤ before))).getLast? with
+    | none => Local.say s!"  略過 {rel}（{before} 之前沒有快照）"
+    | some t => do
+      restoreDb s state rel t
+      n := n + 1
+  for rel in m.files.keys do
+    safe rel
+    let dest := state ++ "/" ++ rel
+    Fs.mkdirs (Path'.parent dest)
+    let got ← s.get s!"files/{rel}" (fun src => receive src dest)
+    if got.isNone then bailMsg s!"遠端少了檔案 {rel}"
+  Local.say s!"已從 {s.text} 還原 {n} 個資料庫、{m.files.size} 個檔案到 {state}"
+
+end Replica

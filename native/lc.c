@@ -37,11 +37,13 @@
 #endif
 #include <brotli/encode.h>
 #include <openssl/bio.h>
+#include <openssl/ec.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/hmac.h>
 #include <openssl/pem.h>
 #include <openssl/rand.h>
+#include <openssl/sha.h>
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
 #include <sqlite3.h>
@@ -679,14 +681,27 @@ u64 lc_listen_unix(const char *path) {
     nonblock(fd); cloexec(fd);
     return (u64)fd + 1;
 }
+/* Small writes go out at once, and a peer that vanished is noticed in two minutes. */
+static void tcp_opts(int fd) {
+    int one = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+    setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof one);
+#ifdef __linux__
+    int idle = 60, step = 20, n = 3; unsigned ms = 120000;
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof idle);
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &step, sizeof step);
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &n, sizeof n);
+    setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &ms, sizeof ms);
+#endif
+}
 /* Accepted socket + 2; 0 would block; 1 error. */
 u64 lc_accept(u64 lfd) {
     struct sockaddr_storage a; socklen_t n = sizeof a;
     memset(&a, 0, sizeof a);
-    int fd = accept((int)lfd, (void *)&a, &n), one = 1;
+    int fd = accept((int)lfd, (void *)&a, &n);
     if (fd < 0) { if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR || errno == ECONNABORTED) return 0; set_errno(); return 1; }
     nonblock(fd); cloexec(fd);
-    if (a.ss_family != AF_UNIX) setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+    if (a.ss_family != AF_UNIX) tcp_opts(fd);
     peer_of(&a);
     return (u64)fd + 2;
 }
@@ -698,9 +713,9 @@ static u64 start_connect(int fd, void *a, socklen_t n) {
 u64 lc_connect_tcp(const char *ip, u64 port) {
     struct sockaddr_storage a; socklen_t n;
     if (!addr_of(ip, port, &a, &n)) return 0;
-    int fd = socket(a.ss_family, SOCK_STREAM, 0), one = 1;
+    int fd = socket(a.ss_family, SOCK_STREAM, 0);
     if (fd < 0) { set_errno(); return 0; }
-    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+    tcp_opts(fd);
     return start_connect(fd, &a, n);
 }
 u64 lc_connect_unix(const char *path) {
@@ -769,7 +784,8 @@ u64 lc_ip_byte(const char *s, u64 i) {
 /* ---------------------------------------------------------------- TLS */
 
 typedef struct cert { struct cert *next; char *host; SSL_CTX *ctx; } cert_t;
-typedef struct { cert_t *certs; SSL_CTX *base; char *alpn_host; SSL_CTX *alpn_ctx; int h2; } tls_t;
+/* `proofs`: the certificates shown to a CA that checks a host (TLS-ALPN-01). */
+typedef struct { cert_t *certs, *proofs; SSL_CTX *base; int ask; } tls_t;
 
 static const char *ssl_msg(void) {
     unsigned long e = ERR_peek_last_error();
@@ -778,6 +794,7 @@ static const char *ssl_msg(void) {
     ERR_clear_error();
     return m;
 }
+static cert_t *cert_named(cert_t *c, const char *host) { while (c && strcasecmp(c->host, host)) c = c->next; return c; }
 static cert_t *cert_for(tls_t *t, const char *host) {
     cert_t *any = NULL;
     for (cert_t *c = t->certs; c; c = c->next) {
@@ -793,6 +810,7 @@ static int on_sni(SSL *s, int *al, void *arg) {
     tls_t *t = arg;
     const char *n = SSL_get_servername(s, TLSEXT_NAMETYPE_host_name);
     if (n) snprintf(g_sni, sizeof g_sni, "%s", n);
+    for (cert_t *p = t->proofs; p; p = p->next) if (SSL_get_SSL_CTX(s) == p->ctx) return SSL_TLSEXT_ERR_OK;
     cert_t *c = cert_for(t, n);
     if (!c) return SSL_TLSEXT_ERR_ALERT_FATAL;
     SSL_set_SSL_CTX(s, c->ctx);
@@ -800,12 +818,33 @@ static int on_sni(SSL *s, int *al, void *arg) {
 }
 static int on_alpn(SSL *s, const uint8_t **out, uint8_t *outn, const uint8_t *in, unsigned inn, void *arg) {
     tls_t *t = arg;
-    (void)s;
-    for (unsigned i = 0; i < inn; i += in[i] + 1u)
-        if (t->alpn_ctx && in[i] == 10 && i + 11 <= inn && !memcmp(in + i + 1, "acme-tls/1", 10)) { *out = in + i + 1; *outn = 10; SSL_set_SSL_CTX(s, t->alpn_ctx); return SSL_TLSEXT_ERR_OK; }
+    for (cert_t *p = t->proofs; p; p = p->next)
+        if (SSL_get_SSL_CTX(s) == p->ctx)
+            for (unsigned i = 0; i < inn; i += in[i] + 1u)
+                if (in[i] == 10 && i + 11 <= inn && !memcmp(in + i + 1, "acme-tls/1", 10)) { *out = in + i + 1; *outn = 10; return SSL_TLSEXT_ERR_OK; }
     for (unsigned i = 0; i < inn; i += in[i] + 1u)
         if (in[i] == 8 && i + 9 <= inn && !memcmp(in + i + 1, "http/1.1", 8)) { *out = in + i + 1; *outn = 8; return SSL_TLSEXT_ERR_OK; }
     return SSL_TLSEXT_ERR_NOACK;
+}
+/* Before anything is answered: a CA's check gets its proof, and a host without a
+ * certificate stops the handshake once, for one to be made (R_ASK). */
+static int on_hello(SSL *s, int *al, void *arg) {
+    tls_t *t = arg; const uint8_t *p; size_t n; char host[256] = "";
+    (void)al;
+    if (SSL_client_hello_get0_ext(s, TLSEXT_TYPE_server_name, &p, &n) && n > 5 && !p[2]) {
+        size_t k = (size_t)(p[3] << 8 | p[4]);
+        if (k + 5 <= n && k < sizeof host) { memcpy(host, p + 5, k); host[k] = 0; }
+    }
+    snprintf(g_sni, sizeof g_sni, "%s", host);
+    if (SSL_client_hello_get0_ext(s, TLSEXT_TYPE_application_layer_protocol_negotiation, &p, &n))
+        for (size_t i = 2; i < n; i += p[i] + 1u)
+            if (p[i] == 10 && i + 11 <= n && !memcmp(p + i + 1, "acme-tls/1", 10)) {
+                cert_t *c = cert_named(t->proofs, host);
+                if (c) SSL_set_SSL_CTX(s, c->ctx);
+                return SSL_CLIENT_HELLO_SUCCESS;
+            }
+    if (t->ask && host[0] && !SSL_get_app_data(s) && !cert_for(t, host)) { SSL_set_app_data(s, t); return SSL_CLIENT_HELLO_RETRY; }
+    return SSL_CLIENT_HELLO_SUCCESS;
 }
 u64 lc_tls_new(void) {
     tls_t *t = xm(sizeof *t); memset(t, 0, sizeof *t);
@@ -814,11 +853,12 @@ u64 lc_tls_new(void) {
     SSL_CTX_set_tlsext_servername_callback(t->base, on_sni);
     SSL_CTX_set_tlsext_servername_arg(t->base, t);
     SSL_CTX_set_alpn_select_cb(t->base, on_alpn, t);
+    SSL_CTX_set_client_hello_cb(t->base, on_hello, t);
     return U(t);
 }
-/* Adds or replaces the certificate for a host ("" the default one); PEM text. */
-u64 lc_tls_cert(u64 h, const char *host, const char *cert, const char *key) {
-    tls_t *t = P(tls_t, h);
+/* Whether a handshake for a host without a certificate waits for one. */
+unit_t lc_tls_ask(u64 h, u64 on) { P(tls_t, h)->ask = (int)on; return 0; }
+static SSL_CTX *ctx_of(tls_t *t, const char *cert, const char *key) {
     SSL_CTX *x = SSL_CTX_new(TLS_server_method());
     SSL_CTX_set_min_proto_version(x, TLS1_2_VERSION);
     SSL_CTX_set_alpn_select_cb(x, on_alpn, t);
@@ -834,9 +874,32 @@ u64 lc_tls_cert(u64 h, const char *host, const char *cert, const char *key) {
     BIO_free(b);
     ok = ok && k && SSL_CTX_use_PrivateKey(x, k) == 1 && SSL_CTX_check_private_key(x) == 1;
     EVP_PKEY_free(k);
-    if (!ok) { set_err("%s", ssl_msg()); SSL_CTX_free(x); return 0; }
-    for (cert_t *p = t->certs; p; p = p->next) if (!strcasecmp(p->host, host)) { SSL_CTX_free(p->ctx); p->ctx = x; return 1; }
-    cert_t *p = xm(sizeof *p); p->host = strdup(host); p->ctx = x; p->next = t->certs; t->certs = p;
+    if (!ok) { set_err("%s", ssl_msg()); SSL_CTX_free(x); return NULL; }
+    return x;
+}
+static void cert_set(cert_t **l, const char *host, SSL_CTX *x) {
+    cert_t *p = cert_named(*l, host);
+    if (p) { SSL_CTX_free(p->ctx); p->ctx = x; return; }
+    p = xm(sizeof *p); p->host = strdup(host); p->ctx = x; p->next = *l; *l = p;
+}
+/* The proof for a host that a CA is about to check; "" as certificate takes it away. */
+u64 lc_tls_proof(u64 h, const char *host, const char *cert, const char *key) {
+    tls_t *t = P(tls_t, h);
+    if (!cert[0]) {
+        for (cert_t **p = &t->proofs; *p; p = &(*p)->next)
+            if (!strcasecmp((*p)->host, host)) { cert_t *c = *p; *p = c->next; SSL_CTX_free(c->ctx); free(c->host); free(c); break; }
+        return 1;
+    }
+    SSL_CTX *x = ctx_of(t, cert, key);
+    if (x) cert_set(&t->proofs, host, x);
+    return x != NULL;
+}
+/* Adds or replaces the certificate for a host ("" the default one); PEM text. */
+u64 lc_tls_cert(u64 h, const char *host, const char *cert, const char *key) {
+    tls_t *t = P(tls_t, h);
+    SSL_CTX *x = ctx_of(t, cert, key);
+    if (!x) return 0;
+    cert_set(&t->certs, host, x);
     if (!host[0]) { /* clients without SNI use the base context */
         SSL_CTX_use_certificate(t->base, SSL_CTX_get0_certificate(x));
         SSL_CTX_use_PrivateKey(t->base, SSL_CTX_get0_privatekey(x));
@@ -848,11 +911,105 @@ u64 lc_tls_cert(u64 h, const char *host, const char *cert, const char *key) {
 }
 u64 lc_tls_has(u64 h, const char *host) { cert_t *c = cert_for(P(tls_t, h), host); return c != NULL; }
 
+/* ---------------------------------------------------------------- keys and certificates (ACME) */
+
+static char *g_str;
+static const char *keep_str(const void *p, size_t n) { g_str = xr(g_str, n + 1); memcpy(g_str, p, n); g_str[n] = 0; return g_str; }
+static const char *url64(const uint8_t *p, size_t n) {
+    static const char T[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    g_str = xr(g_str, n * 4 / 3 + 4); char *o = g_str;
+    for (size_t i = 0; i < n; i += 3) {
+        uint32_t v = (uint32_t)p[i] << 16 | (i + 1 < n ? (uint32_t)p[i + 1] << 8 : 0) | (i + 2 < n ? p[i + 2] : 0);
+        *o++ = T[v >> 18]; *o++ = T[(v >> 12) & 63];
+        if (i + 1 < n) *o++ = T[(v >> 6) & 63];
+        if (i + 2 < n) *o++ = T[v & 63];
+    }
+    *o = 0;
+    return g_str;
+}
+static const char *bio_str(BIO *b) { char *p; long n = BIO_get_mem_data(b, &p); keep_str(p, (size_t)n); BIO_free(b); return g_str; }
+static EVP_PKEY *key_of(const char *pem) { BIO *b = BIO_new_mem_buf(pem, -1); EVP_PKEY *k = PEM_read_bio_PrivateKey(b, NULL, NULL, NULL); BIO_free(b); if (!k) set_err("%s", ssl_msg()); return k; }
+/* A new P-256 key, PEM. */
+const char *lc_ec_new(void) {
+    EVP_PKEY *k = EVP_EC_gen("P-256"); BIO *b = BIO_new(BIO_s_mem());
+    PEM_write_bio_PKCS8PrivateKey(b, k, NULL, NULL, 0, NULL, NULL);
+    EVP_PKEY_free(k);
+    return bio_str(b);
+}
+/* The public point: 0 its x, 1 its y; base64url. "" for a bad key. */
+const char *lc_ec_point(const char *pem, u64 y) {
+    EVP_PKEY *k = key_of(pem); BIGNUM *n = NULL; uint8_t d[32];
+    if (!k) return "";
+    int ok = EVP_PKEY_get_bn_param(k, y ? "qy" : "qx", &n) && BN_bn2binpad(n, d, 32) == 32;
+    BN_free(n); EVP_PKEY_free(k);
+    return ok ? url64(d, 32) : "";
+}
+/* ES256: r and s, base64url. */
+const char *lc_ec_sign(const char *pem, const char *data) {
+    EVP_PKEY *k = key_of(pem); uint8_t d[256], o[64]; size_t n = sizeof d; const uint8_t *p = d;
+    if (!k) return "";
+    EVP_MD_CTX *c = EVP_MD_CTX_new();
+    int ok = EVP_DigestSignInit(c, NULL, EVP_sha256(), NULL, k) == 1 && EVP_DigestSign(c, d, &n, (const uint8_t *)data, strlen(data)) == 1;
+    EVP_MD_CTX_free(c); EVP_PKEY_free(k);
+    ECDSA_SIG *s = ok ? d2i_ECDSA_SIG(NULL, &p, (long)n) : NULL;
+    if (!s) return "";
+    BN_bn2binpad(ECDSA_SIG_get0_r(s), o, 32); BN_bn2binpad(ECDSA_SIG_get0_s(s), o + 32, 32);
+    ECDSA_SIG_free(s);
+    return url64(o, 64);
+}
+const char *lc_sha256_url(const char *s) { uint8_t d[32]; SHA256((const uint8_t *)s, strlen(s), d); return url64(d, 32); }
+static int add_ext(X509 *c, STACK_OF(X509_EXTENSION) *l, int nid, const char *v) {
+    X509_EXTENSION *e = X509V3_EXT_conf_nid(NULL, NULL, nid, v);
+    if (!e) return 0;
+    if (c) { X509_add_ext(c, e, -1); X509_EXTENSION_free(e); } else sk_X509_EXTENSION_push(l, e);
+    return 1;
+}
+/* A signing request for `DNS:a,DNS:b`; DER in base64url. */
+const char *lc_csr(const char *pem, const char *names) {
+    EVP_PKEY *k = key_of(pem); uint8_t *d = NULL;
+    if (!k) return "";
+    X509_REQ *r = X509_REQ_new(); STACK_OF(X509_EXTENSION) *l = sk_X509_EXTENSION_new_null();
+    int ok = add_ext(NULL, l, NID_subject_alt_name, names) && X509_REQ_add_extensions(r, l) && X509_REQ_set_pubkey(r, k) && X509_REQ_sign(r, k, EVP_sha256());
+    int n = ok ? i2d_X509_REQ(r, &d) : 0;
+    const char *o = n > 0 ? url64(d, (size_t)n) : "";
+    if (n <= 0) set_err("%s", ssl_msg());
+    OPENSSL_free(d); sk_X509_EXTENSION_pop_free(l, X509_EXTENSION_free); X509_REQ_free(r); EVP_PKEY_free(k);
+    return o;
+}
+/* The certificate that answers TLS-ALPN-01 for `host`: it carries the SHA-256 of the key authorization. */
+const char *lc_proof_cert(const char *pem, const char *host, const char *auth) {
+    EVP_PKEY *k = key_of(pem); uint8_t d[34] = { 4, 32 }; char san[300];
+    if (!k) return "";
+    SHA256((const uint8_t *)auth, strlen(auth), d + 2);
+    snprintf(san, sizeof san, "DNS:%s", host);
+    X509 *c = X509_new(); ASN1_OBJECT *id = OBJ_txt2obj("1.3.6.1.5.5.7.1.31", 1); ASN1_OCTET_STRING *v = ASN1_OCTET_STRING_new();
+    ASN1_OCTET_STRING_set(v, d, 34);
+    X509_EXTENSION *e = X509_EXTENSION_create_by_OBJ(NULL, id, 1, v);
+    X509_set_version(c, 2); ASN1_INTEGER_set(X509_get_serialNumber(c), 1);
+    X509_gmtime_adj(X509_getm_notBefore(c), -86400); X509_gmtime_adj(X509_getm_notAfter(c), 7 * 86400);
+    X509_set_pubkey(c, k);
+    X509_NAME_add_entry_by_txt(X509_get_subject_name(c), "CN", MBSTRING_ASC, (const uint8_t *)"leecloud acme", -1, -1, 0);
+    X509_set_issuer_name(c, X509_get_subject_name(c));
+    int ok = add_ext(c, NULL, NID_subject_alt_name, san) && X509_add_ext(c, e, -1) && X509_sign(c, k, EVP_sha256());
+    BIO *b = BIO_new(BIO_s_mem());
+    if (ok) PEM_write_bio_X509(b, c); else set_err("%s", ssl_msg());
+    X509_EXTENSION_free(e); ASN1_OCTET_STRING_free(v); ASN1_OBJECT_free(id); X509_free(c); EVP_PKEY_free(k);
+    return bio_str(b);
+}
+/* When the first certificate starts (0) or ends (1), in seconds since 1970; 0 for none. */
+u64 lc_cert_time(const char *pem, u64 end) {
+    BIO *b = BIO_new_mem_buf(pem, -1); X509 *c = PEM_read_bio_X509(b, NULL, NULL, NULL); BIO_free(b);
+    if (!c) { set_err("%s", ssl_msg()); return 0; }
+    struct tm t; int ok = ASN1_TIME_to_tm(end ? X509_get0_notAfter(c) : X509_get0_notBefore(c), &t);
+    X509_free(c);
+    return ok ? (u64)timegm(&t) : 0;
+}
+
 /* ---------------------------------------------------------------- connections */
 
 /* A non-blocking descriptor with its input and output buffers, TLS or not. */
 typedef struct { int fd, wfd; SSL *ssl; buf_t in, out; int hs; } conn_t;
-enum { R_END = 0, R_READ = 1, R_WRITE = 2, R_ERR = 3, R_BASE = 8 };
+enum { R_END = 0, R_READ = 1, R_WRITE = 2, R_ERR = 3, R_ASK = 4, R_BASE = 8 };
 
 u64 lc_conn_new(u64 fd) { conn_t *c = xm(sizeof *c); memset(c, 0, sizeof *c); c->fd = c->wfd = (int)fd; return U(c); }
 u64 lc_conn_fd(u64 h) { return (u64)P(conn_t, h)->fd; }
@@ -896,6 +1053,7 @@ static u64 ssl_code(conn_t *c, int r) {
     int e = SSL_get_error(c->ssl, r);
     if (e == SSL_ERROR_WANT_READ) return R_READ;
     if (e == SSL_ERROR_WANT_WRITE) return R_WRITE;
+    if (e == SSL_ERROR_WANT_CLIENT_HELLO_CB) return R_ASK;
     if (e == SSL_ERROR_ZERO_RETURN) return R_END;
     long v = SSL_get_verify_result(c->ssl);
     if (e == SSL_ERROR_SYSCALL && !ERR_peek_error()) { if (r == 0 || errno == 0) return R_END; set_errno(); return R_ERR; }
@@ -914,7 +1072,8 @@ u64 lc_conn_handshake(u64 h) {
     if (k == R_END) { set_err("TLS: connection closed during the handshake"); return R_ERR; }
     return k;
 }
-const char *lc_conn_sni(u64 h) { const char *s = P(conn_t, h)->ssl ? SSL_get_servername(P(conn_t, h)->ssl, TLSEXT_NAMETYPE_host_name) : NULL; return s ? s : ""; }
+/* The host that the last handshake named. */
+const char *lc_sni(void) { return g_sni; }
 /* Reads once, up to max bytes, into the input buffer. */
 u64 lc_conn_fill(u64 h, u64 max) {
     conn_t *c = P(conn_t, h);

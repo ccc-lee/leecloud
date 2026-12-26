@@ -427,9 +427,13 @@ def originForm (t : String) : String :=
     if p.isEmpty then "/" else p
   else t
 
+def noCert (_ : String) : Co Unit := pure ()
+
 structure ServerOpts where
   /-- The certificates (`C.tlsNew`), 0 for plain HTTP. -/
   tls : Nat
+  /-- Gets a certificate for a host that has none, during its handshake. -/
+  want : String → Co Unit
   compress : Bool
   /-- Requests being handled, for the graceful shutdown. -/
   active : IO.Ref Nat
@@ -480,7 +484,7 @@ partial def serveConn (o : ServerOpts) (h : Req → Co Resp) (c : Conn) (peer : 
 /-- Serves a listening socket. -/
 def serve (o : ServerOpts) (lfd : Nat) (h : Req → Co Resp) : Co Unit :=
   acceptLoop lfd o.stop (fun c peer => do
-    if o.tls != 0 then c.acceptTls o.tls
+    if o.tls != 0 then c.acceptTls o.tls o.want
     serveConn o h c peer)
 
 /-! ## The client -/

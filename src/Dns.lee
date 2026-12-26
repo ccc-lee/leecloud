@@ -1,0 +1,87 @@
+/-!
+TXT records through the API of a DNS provider, Cloudflare or Linode, for the
+DNS-01 check of wildcard certificates.
+-/
+
+import Http
+import Fs
+
+structure Dns where
+  provider : String
+  token : String
+  api : String
+  /-- How long the records take to be seen, in seconds. -/
+  wait : Nat
+  trust : Trust
+
+/-- A record made here: its zone and its own id. -/
+structure DnsRecord where
+  zone : String
+  id : String
+
+namespace Dns
+
+def new (trust : Trust) (j : J) : Co Dns := do
+  let p := j.getStr "provider"
+  match [("cloudflare", ("CLOUDFLARE_API_TOKEN", "https://api.cloudflare.com/client/v4")),
+      ("linode", ("LINODE_TOKEN", "https://api.linode.com/v4"))].lookup p with
+  | none => raiseMsg s!"不支援的 DNS 供應商 {p}（cloudflare、linode）"
+  | some (var, api) => do
+    let env ← io (Fs.env? var)
+    let token := (j.getStr? "api_token").getD (env.getD "")
+    if token.isEmpty then bailMsg s!"[tls.acme.dns] 缺 api_token（或環境變數 {var}）"
+    return ⟨p, token, ((j.getStr? "api_url").getD api).dropRightWhile' '/', j.getNat "propagation_seconds" 30, trust⟩
+
+def call (d : Dns) (method path : String) (hs : Headers) (body : Option J) : Co J := do
+  let (st, _, j) ← fetchJson d.trust method (d.api ++ path) (("authorization", "Bearer " ++ d.token) :: hs) body
+  if st < 200 || st ≥ 300 || !(j.getBool "success" true) then
+    let t ← io j.text
+    bailMsg s!"{d.provider} API {st}：{t}"
+  return j
+
+/-- An id is text at Cloudflare, a number at Linode. -/
+def idOf (j : J) : Option String :=
+  match j.at_ "id" with
+  | .str s => some s
+  | .num n => some n
+  | _ => none
+
+def isCloudflare (d : Dns) : Bool := d.provider == "cloudflare"
+
+def zoneNamed (d : Dns) (name : String) : Co (Option String) := do
+  if d.isCloudflare then
+    let j ← d.call "GET" s!"/zones?name={name}" [] none
+    return (j.at_ "result").items.head?.bind idOf
+  else do
+    let f ← io (J.text (.obj [("domain", .str name)]))
+    let j ← d.call "GET" "/domains" [("x-filter", f)] none
+    return (j.at_ "data").items.head?.bind idOf
+
+/-- The zone that holds a name: the longest of its parents that is one. -/
+def zoneIn (d : Dns) (fqdn : String) : List String → Co (String × String)
+  | [] => raiseMsg s!"{d.provider} 上找不到管理 {fqdn} 的網域"
+  | [_] => raiseMsg s!"{d.provider} 上找不到管理 {fqdn} 的網域"
+  | l :: ls => do
+    let name := ".".intercalate (l :: ls)
+    match ← d.zoneNamed name with
+    | some id => return (id, name)
+    | none => d.zoneIn fqdn ls
+
+def create (d : Dns) (fqdn value : String) : Co DnsRecord := do
+  let (zone, name) ← d.zoneIn fqdn ((fqdn.splitOn ".").drop 1)
+  let j ← (if d.isCloudflare then do
+      let j ← d.call "POST" s!"/zones/{zone}/dns_records" []
+        (some (.obj [("type", .str "TXT"), ("name", .str fqdn), ("content", .str value), ("ttl", .nat 60)]))
+      pure (j.at_ "result")
+    else -- names are relative to the zone here
+      d.call "POST" s!"/domains/{zone}/records" []
+        (some (.obj [("type", .str "TXT"), ("name", .str (fqdn.dropRight (name.length + 1))), ("target", .str value), ("ttl_sec", .nat 300)])) : Co J)
+  match idOf j with
+  | some id => return ⟨zone, id⟩
+  | none => raiseMsg s!"{d.provider} 沒有回傳記錄的 id"
+
+def delete (d : Dns) (r : DnsRecord) : Co Unit := do
+  let _ ← d.call "DELETE" (if d.isCloudflare then s!"/zones/{r.zone}/dns_records/{r.id}" else s!"/domains/{r.zone}/records/{r.id}") [] none
+  return ()
+
+end Dns
