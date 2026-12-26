@@ -1,0 +1,133 @@
+/-!
+SQLite: statements are kept by the C layer, so a query costs a lookup, the
+bindings and the steps.
+-/
+
+import Fs
+import Json
+
+structure Db where
+  h : Nat
+
+instance : Inhabited Db := ⟨⟨0⟩⟩
+
+/-- A value to bind. -/
+inductive P where
+  | null
+  | nat (n : Nat)
+  /-- A JSON number, as written. -/
+  | num (s : String)
+  | text (s : String)
+  | blob (b : Buf)
+
+instance : Inhabited P := ⟨.null⟩
+
+def P.ofOpt : Option String → P
+  | some s => .text s
+  | none => .null
+
+namespace Db
+
+def script (d : Db) (sql : String) : Co Nat := do
+  let r ← io (C.dbScript (u d.h) sql)
+  if r.val == 0 then
+    let m ← io C.err
+    bailMsg m
+  return r.val - 1
+
+/-- Opens (makes) a database file with the settings every store uses. -/
+def openFile (path : String) : Co Db := do
+  Fs.mkdirs (Path'.parent path)
+  let h ← io (C.dbOpen path)
+  if h.val == 0 then
+    let e ← io (cErr s!"開不了 {path}")
+    bail e
+  let d : Db := ⟨h.val⟩
+  let _ ← (d.script "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;").context path
+  return d
+
+def close (d : Db) : IO Unit := C.dbClose (u d.h)
+
+def bind1 (st : UInt64) (i : Nat) : P → IO UInt64
+  | .null => C.stNull st (u i)
+  | .nat n => C.stInt st (u i) (u n)
+  | .num t => C.stNum st (u i) t
+  | .text s => C.stText st (u i) s
+  | .blob b => C.stBlob st (u i) (u b.h)
+
+def bindAll (st : UInt64) : Nat → List P → IO Unit
+  | _, [] => pure ()
+  | i, p :: ps => do
+    let _ ← bind1 st i p
+    bindAll st (i + 1) ps
+
+partial def steps {α : Type} (st : UInt64) (f : UInt64 → IO α) (acc : List α) : IO (Res (List α)) := do
+  let r ← C.stStep st
+  if r.val == 1 then
+    let a ← f st
+    steps st f (a :: acc)
+  else if r.val == 0 then return .ok acc.reverse
+  else
+    let m ← C.err
+    return .error (fail m)
+
+/-- Runs a statement; `f` reads each row. -/
+def rowsIO {α : Type} (d : Db) (sql : String) (ps : List P) (f : UInt64 → IO α) : IO (Res (List α)) := do
+  let st ← C.dbStmt (u d.h) sql
+  if st.val == 0 then
+    let m ← C.err
+    return .error (fail m)
+  bindAll st 1 ps
+  let r ← steps st f []
+  C.stDone (u d.h) st
+  return r
+
+def rows {α : Type} (d : Db) (sql : String) (ps : List P) (f : UInt64 → IO α) : Co (List α) := tryIO (d.rowsIO sql ps f)
+
+def first {α : Type} (d : Db) (sql : String) (ps : List P) (f : UInt64 → IO α) : Co (Option α) := do
+  let xs ← d.rows sql ps f
+  return xs.head?
+
+def changes (d : Db) : IO Nat := do
+  let n ← C.dbChanges (u d.h)
+  pure n.val
+
+/-- Runs a statement without rows; how many rows it changed. -/
+def run (d : Db) (sql : String) (ps : List P) : Co Nat := do
+  let _ ← d.rows sql ps (fun _ => pure ())
+  io d.changes
+
+/-- All of `x` in one transaction. -/
+def tx {α : Type} (d : Db) (x : Co α) : Co α := do
+  let _ ← d.script "BEGIN IMMEDIATE"
+  match ← x.attempt with
+  | .ok a => do
+    let _ ← d.script "COMMIT"
+    return a
+  | .error e => do
+    let _ ← (d.script "ROLLBACK").attempt
+    raise e
+
+end Db
+
+/-! ## Reading columns -/
+
+def colStr (i : Nat) (st : UInt64) : IO String := C.stStr st (u i)
+def colNat (i : Nat) (st : UInt64) : IO Nat := do
+  let v ← C.stNat st (u i)
+  pure v.val
+def colNull (i : Nat) (st : UInt64) : IO Bool := do
+  let v ← C.stType st (u i)
+  pure (v.val == 5)
+def colStr? (i : Nat) (st : UInt64) : IO (Option String) := do
+  if (← colNull i st) then return none
+  let s ← colStr i st
+  return some s
+def colNat? (i : Nat) (st : UInt64) : IO (Option Nat) := do
+  if (← colNull i st) then return none
+  let s ← colNat i st
+  return some s
+def colBuf (i : Nat) (st : UInt64) : IO Buf := do
+  let b ← Buf.new
+  C.stBytes st (u i) (u b.h)
+  return b

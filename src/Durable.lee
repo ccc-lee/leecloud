@@ -1,0 +1,83 @@
+/-!
+The storage of Durable Objects (`ctx.storage`) and their alarms. The objects
+themselves live in the Worker processes; an id always goes to the same one.
+-/
+
+import Db
+
+namespace Durable
+
+def openDb (path : String) : Co Db := do
+  let d ← Db.openFile path
+  let _ ← d.script "CREATE TABLE IF NOT EXISTS storage (
+               ns TEXT NOT NULL, id TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL,
+               PRIMARY KEY (ns, id, key)) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS alarms (
+               ns TEXT NOT NULL, id TEXT NOT NULL, at INTEGER NOT NULL,
+               PRIMARY KEY (ns, id)) WITHOUT ROWID;"
+  return d
+
+/-- One operation: `{op: get|put|delete|list|deleteAll|getAlarm|setAlarm|deleteAlarm, …}`.
+Values are texts the runtime has encoded. -/
+def op (d : Db) (ns id : String) (q : J) : Co J := do
+  let me : List P := [.text ns, .text id]
+  match q.getStr "op" with
+  | "get" => do
+    let mut out : List (String × J) := []
+    for k in q.getStrs "keys" do
+      match ← d.first "SELECT value FROM storage WHERE ns = ? AND id = ? AND key = ?" (me ++ [.text k]) (colStr 0) with
+      | some v => out := (k, J.str v) :: out
+      | none => pure ()
+    return .obj [("values", .obj out.reverse)]
+  | "put" => do
+    d.tx (do
+      for (k, v) in (q.at_ "entries").fields do
+        let _ ← d.run "INSERT OR REPLACE INTO storage VALUES (?, ?, ?, ?)" (me ++ [.text k, .text (v.str?.getD "null")])
+      pure ())
+    return .obj []
+  | "delete" => do
+    let mut n := 0
+    for k in q.getStrs "keys" do
+      let c ← d.run "DELETE FROM storage WHERE ns = ? AND id = ? AND key = ?" (me ++ [.text k])
+      n := n + c
+    return .obj [("deleted", J.nat n)]
+  | "deleteAll" => do
+    let _ ← d.run "DELETE FROM storage WHERE ns = ? AND id = ?" me
+    return .obj []
+  | "list" => do
+    let sql := "SELECT key, value FROM storage WHERE ns = ?1 AND id = ?2
+                       AND substr(key, 1, length(?3)) = ?3 AND key >= ?4 AND (?5 IS NULL OR key < ?5)
+                     ORDER BY key " ++ (if q.getBool "reverse" false then "DESC" else "ASC") ++ " LIMIT ?6"
+    let lim : P := match q.getNat? "limit" with
+      | some n => .nat n
+      | none => .num "-1"
+    let es ← d.rows sql (me ++ [.text (q.getStr "prefix"), .text (q.getStr "start"), P.ofOpt (q.getStr? "end"), lim]) (fun st => do
+      let k ← colStr 0 st
+      let v ← colStr 1 st
+      return J.arr [.str k, .str v])
+    return .obj [("entries", .arr es)]
+  | "getAlarm" => do
+    let a ← d.first "SELECT at FROM alarms WHERE ns = ? AND id = ?" me (colNat 0)
+    return .obj [("at", match a with
+      | some n => J.nat n
+      | none => .null)]
+  | "setAlarm" => do
+    let _ ← d.run "INSERT OR REPLACE INTO alarms VALUES (?, ?, ?)" (me ++ [.nat (q.getNat "at" 0)])
+    return .obj []
+  | "deleteAlarm" => do
+    let _ ← d.run "DELETE FROM alarms WHERE ns = ? AND id = ?" me
+    return .obj []
+  | o => raiseMsg s!"不支援的 storage 操作 {o}"
+
+/-- Takes the alarms that are due (one that fails is set again by its caller). -/
+def takeDue (d : Db) (now : Nat) : Co (List (String × String)) := do
+  let due ← d.rows "SELECT ns, id, at FROM alarms WHERE at <= ?" [.nat now] (fun st => do
+    let ns ← colStr 0 st
+    let id ← colStr 1 st
+    let at_ ← colNat 2 st
+    return (ns, id, at_))
+  for (ns, id, at_) in due do
+    let _ ← d.run "DELETE FROM alarms WHERE ns = ? AND id = ? AND at = ?" [.text ns, .text id, .nat at_]
+  return due.map (fun p => (p.1, p.2.1))
+
+end Durable

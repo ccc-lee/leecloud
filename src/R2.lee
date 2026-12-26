@@ -1,0 +1,251 @@
+/-!
+R2: an object's bytes are a file named by the SHA-256 of its key; what is
+known about it is a row in SQLite.
+-/
+
+import Db
+import Http
+
+structure R2 where
+  root : String
+  db : Db
+
+instance : Inhabited R2 := ⟨⟨"", ⟨0⟩⟩⟩
+
+/-- SHA-256 of a text, in hex. -/
+def sha256 (s : String) : IO String := do
+  let h ← C.hashNew (u 256)
+  C.hashStr h s
+  C.hashHex h
+
+/-- A body that was received into a file. -/
+structure Received where
+  size : Nat
+  md5 : String
+  sha : String
+
+partial def recvLoop (s : Source) (fd : Nat) (md sh : UInt64) (b : Buf) (size : Nat) : Co Nat := do
+  let more ← s.next b
+  let n ← io b.len
+  if n > 0 then
+    io (C.hashBuf md (u b.h) (u 0) (u nowhere))
+    io (C.hashBuf sh (u b.h) (u 0) (u nowhere))
+    needOk "寫檔失敗" (C.write (u fd) (u b.h))
+  if more then recvLoop s fd md sh b (size + n) else return size + n
+
+/-- Writes a stream to `path`, taking its size and digests on the way. -/
+def receive (s : Source) (path : String) : Co Received := do
+  let r ← io (C.openFd path (u 1) (u 420))
+  if r.val == 0 then
+    let e ← io (cErr s!"寫不了 {path}")
+    bail e
+  let fd := r.val - 1
+  let md ← io (C.hashNew (u 5))
+  let sh ← io (C.hashNew (u 256))
+  let out ← (scoped (fun b => recvLoop s fd md sh b 0)).attempt
+  io (C.fdClose (u fd))
+  let m ← io (C.hashHex md)
+  let h ← io (C.hashHex sh)
+  match out with
+  | .ok n => return ⟨n, m, h⟩
+  | .error e => do
+    io (Fs.remove path)
+    raise e
+
+namespace R2
+
+def openAt (root : String) : Co R2 := do
+  Fs.mkdirs (root ++ "/tmp")
+  let d ← Db.openFile (root ++ "/r2.sqlite")
+  let _ ← d.script "CREATE TABLE IF NOT EXISTS uploads (
+               upload_id TEXT PRIMARY KEY, bucket TEXT NOT NULL, key TEXT NOT NULL,
+               http_metadata TEXT NOT NULL, custom_metadata TEXT NOT NULL, created INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS parts (
+               upload_id TEXT NOT NULL, n INTEGER NOT NULL, etag TEXT NOT NULL, size INTEGER NOT NULL,
+               PRIMARY KEY (upload_id, n)) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS objects (
+               bucket TEXT NOT NULL, key TEXT NOT NULL, size INTEGER NOT NULL, etag TEXT NOT NULL,
+               version TEXT NOT NULL, uploaded INTEGER NOT NULL,
+               http_metadata TEXT NOT NULL, custom_metadata TEXT NOT NULL,
+               PRIMARY KEY (bucket, key)) WITHOUT ROWID;"
+  return ⟨root, d⟩
+
+def filePath (r : R2) (bucket key : String) : IO String := do
+  let h ← sha256 key
+  return s!"{r.root}/objects/{bucket}/{h.take 2}/{h}"
+
+def tmpPath (r : R2) : IO String := do
+  let x ← randomHex 16
+  return s!"{r.root}/tmp/{x}"
+
+def objJson (key : String) (size : Nat) (etag version : String) (uploaded : Nat) (http custom : J) : J :=
+  .obj [("key", .str key), ("size", J.nat size), ("etag", .str etag), ("httpEtag", .str ("\"" ++ etag ++ "\"")),
+    ("version", .str version), ("uploaded", J.nat uploaded), ("httpMetadata", http), ("customMetadata", custom),
+    ("storageClass", .str "Standard")]
+
+def asObj (j : J) : J := if j.isObj then j else .obj []
+
+def rowJson (st : UInt64) : IO J := do
+  let k ← colStr 0 st
+  let size ← colNat 1 st
+  let etag ← colStr 2 st
+  let ver ← colStr 3 st
+  let up ← colNat 4 st
+  let h ← colStr 5 st
+  let hj ← J.parseD h
+  let c ← colStr 6 st
+  let cj ← J.parseD c
+  return objJson k size etag ver up (asObj hj) (asObj cj)
+
+/-- Moves a received file to its place and records it. -/
+def commit (r : R2) (bucket key tmp : String) (size : Nat) (etag : String) (http custom : J) : Co J := do
+  let dest ← io (r.filePath bucket key)
+  Fs.mkdirs (Path'.parent dest)
+  Fs.rename tmp dest
+  let version ← io (randomHex 16)
+  let now ← io nowMs
+  let ht ← io http.text
+  let ct ← io custom.text
+  let _ ← r.db.run "INSERT OR REPLACE INTO objects VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+    [.text bucket, .text key, .nat size, .text etag, .text version, .nat now, .text ht, .text ct]
+  return objJson key size etag version now http custom
+
+def head (r : R2) (bucket key : String) : Co (Option J) :=
+  r.db.first "SELECT key, size, etag, version, uploaded, http_metadata, custom_metadata FROM objects WHERE bucket = ? AND key = ?"
+    [.text bucket, .text key] rowJson
+
+def delete1 (r : R2) (bucket key : String) : Co Unit := do
+  let _ ← r.db.run "DELETE FROM objects WHERE bucket = ? AND key = ?" [.text bucket, .text key]
+  let p ← io (r.filePath bucket key)
+  io (Fs.remove p)
+
+/-- Copies an object; `none` for the metadata keeps the source's. -/
+def copy (r : R2) (srcBucket srcKey bucket key : String) (metadata : Option (J × J)) : Co (Option J) := do
+  match ← r.head srcBucket srcKey with
+  | none => return none
+  | some src => do
+    let tmp ← io r.tmpPath
+    let from_ ← io (r.filePath srcBucket srcKey)
+    Fs.copy from_ tmp
+    let (h, c) := metadata.getD (src.at_ "httpMetadata", src.at_ "customMetadata")
+    let o ← r.commit bucket key tmp (src.getNat "size" 0) (src.getStr "etag") h c
+    return some o
+
+/-! ## Multipart uploads -/
+
+def createUpload (r : R2) (bucket key : String) (http custom : J) : Co String := do
+  let id ← io (randomHex 16)
+  let ht ← io http.text
+  let ct ← io custom.text
+  let now ← io nowMs
+  let _ ← r.db.run "INSERT INTO uploads VALUES (?, ?, ?, ?, ?, ?)"
+    [.text id, .text bucket, .text key, .text ht, .text ct, .nat now]
+  return id
+
+/-- Bucket and key of an upload. -/
+def upload (r : R2) (id : String) : Co (Option (String × String)) :=
+  r.db.first "SELECT bucket, key FROM uploads WHERE upload_id = ?" [.text id] (fun st => do
+    let b ← colStr 0 st
+    let k ← colStr 1 st
+    return (b, k))
+
+def partPath (r : R2) (id : String) (n : Nat) : String := s!"{r.root}/parts/{id}/{n}"
+
+def commitPart (r : R2) (id : String) (n : Nat) (tmp : String) (size : Nat) (etag : String) : Co Unit := do
+  let dest := r.partPath id n
+  Fs.mkdirs (Path'.parent dest)
+  Fs.rename tmp dest
+  let _ ← r.db.run "INSERT OR REPLACE INTO parts VALUES (?, ?, ?, ?)" [.text id, .nat n, .text etag, .nat size]
+  return ()
+
+def abortUpload (r : R2) (id : String) : Co Unit := do
+  let _ ← r.db.run "DELETE FROM uploads WHERE upload_id = ?" [.text id]
+  let _ ← r.db.run "DELETE FROM parts WHERE upload_id = ?" [.text id]
+  io (Fs.removeAll s!"{r.root}/parts/{id}")
+
+/-- Appends a file to an open one. -/
+partial def appendFile (from_ to : Nat) (off : Nat) (b : Buf) : Co Nat := do
+  let k ← io (C.pread (u from_) (u b.h) (u off) (u 262144))
+  if k.val == 0 then return off
+  needOk "寫檔失敗" (C.write (u to) (u b.h))
+  appendFile from_ to (off + k.val) b
+
+def joinParts (r : R2) (id : String) (known : List (Nat × String)) (fd : Nat) (md : UInt64) (last size : Nat) :
+    List (Nat × String) → Co Nat
+  | [] => pure size
+  | (n, etag) :: rest => do
+    if n ≤ last then bailMsg "InvalidPartOrder：段號要遞增"
+    let want := etag.replace "\"" ""
+    if !(known.contains (n, want)) then bailMsg s!"InvalidPart：第 {n} 段不存在或 ETag 不符"
+    let f ← io (C.openFd (r.partPath id n) (u 0) (u 0))
+    if f.val == 0 then bailMsg s!"InvalidPart：第 {n} 段讀不到"
+    let k ← scoped (fun b => (appendFile (f.val - 1) fd 0 b).finally (C.fdClose (u (f.val - 1))))
+    scoped (fun b => io (do
+      let _ ← C.bufUnhex (u b.h) want
+      C.hashBuf md (u b.h) (u 0) (u nowhere)))
+    joinParts r id known fd md n (size + k) rest
+
+/-- Joins the parts. The ETag is S3's: the MD5 of the parts' MD5s, and how many. -/
+def completeUpload (r : R2) (id : String) (parts : List (Nat × String)) : Co J := do
+  let row ← r.db.first "SELECT bucket, key, http_metadata, custom_metadata FROM uploads WHERE upload_id = ?" [.text id] (fun st => do
+    let b ← colStr 0 st
+    let k ← colStr 1 st
+    let h ← colStr 2 st
+    let hj ← J.parseD h
+    let c ← colStr 3 st
+    let cj ← J.parseD c
+    return (b, k, asObj hj, asObj cj))
+  match row with
+  | none => raiseMsg s!"NoSuchUpload：找不到上傳 {id}"
+  | some (bucket, key, http, custom) => do
+    if parts.isEmpty then bailMsg "InvalidPart：至少要有一段"
+    let known ← r.db.rows "SELECT n, etag FROM parts WHERE upload_id = ?" [.text id] (fun st => do
+      let n ← colNat 0 st
+      let e ← colStr 1 st
+      return (n, e))
+    let tmp ← io r.tmpPath
+    let f ← io (C.openFd tmp (u 1) (u 420))
+    if f.val == 0 then bailMsg "開不了暫存檔"
+    let md ← io (C.hashNew (u 5))
+    let out ← (joinParts r id known (f.val - 1) md 0 0 parts).attempt
+    io (C.fdClose (u (f.val - 1)))
+    let hex ← io (C.hashHex md)
+    match out with
+    | .error e => do
+      io (Fs.remove tmp)
+      raise e
+    | .ok size => do
+      let o ← r.commit bucket key tmp size s!"{hex}-{parts.length}" http custom
+      r.abortUpload id
+      return o
+
+/-! ## Listing -/
+
+/-- Takes rows until the page is full. Rows below a common prefix (up to the
+delimiter) become one entry of `prefixes`. -/
+def page (pre delim : String) (limit : Nat) : List J → List J → List String → String → Bool × List J × List String × String
+  | [], objs, prs, last => (false, objs.reverse, prs.reverse, last)
+  | o :: rest, objs, prs, last =>
+    if objs.length + prs.length ≥ limit then (true, objs.reverse, prs.reverse, last)
+    else
+      let key := o.getStr "key"
+      let cut := if delim.isEmpty then none else ((key.drop pre.length).indexOf? delim)
+      match cut with
+      | some i =>
+        let p := key.take (pre.length + i + delim.length)
+        let prs := if prs.head? == some p then prs else p :: prs
+        page pre delim limit rest objs prs key
+      | none => page pre delim limit rest (o :: objs) prs key
+
+def list (r : R2) (bucket pre : String) (limit : Nat) (cursor delim : String) : Co J := do
+  let limit := Nat.max 1 (Nat.min limit 1000)
+  let sql := "SELECT key, size, etag, version, uploaded, http_metadata, custom_metadata FROM objects
+             WHERE bucket = ?1 AND substr(key, 1, length(?2)) = ?2 AND key > ?3 ORDER BY key"
+  -- with a delimiter many rows may fold into one entry, so all are read
+  let sql := if delim.isEmpty then sql ++ s!" LIMIT {limit + 1}" else sql
+  let rows ← r.db.rows sql [.text bucket, .text pre, .text cursor] rowJson
+  let (more, objs, prs, last) := page pre delim limit rows [] [] ""
+  return .obj ([("objects", J.arr objs), ("truncated", J.bool more), ("delimitedPrefixes", J.strs prs)]
+    ++ (if more then [("cursor", J.str last)] else []))
+
+end R2

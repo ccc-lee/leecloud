@@ -1,0 +1,158 @@
+/-!
+Workflows: work in steps that survives a restart. A run is replayed: `run` is
+called from the start each time it wakes, finished steps answer from here,
+and it stops at a sleep or an event that is not there yet.
+-/
+
+import Gateway
+
+namespace Workflows
+
+def me (wf id : String) : List P := [.text wf, .text id]
+
+/-- What the Worker may ask of an instance. -/
+def op (d : Db) (wake : Bell) (wf : String) (q : J) : Co J := do
+  let id := q.getStr "id"
+  let now ← io nowMs
+  let wakeUp : Co J := do
+    ring wake
+    return .obj []
+  match q.getStr "op" with
+  | "create" => do
+    let fresh ← io (randomHex 16)
+    let id := if id.isEmpty then fresh else id
+    let old ← d.first "SELECT status FROM instances WHERE wf = ? AND id = ?" (me wf id) (colStr 0)
+    if old.isSome then bailMsg s!"Workflow 實例 {id} 已經存在"
+    let ps ← io (q.at_ "params").text
+    let _ ← d.run "INSERT INTO instances (wf, id, status, params, created, updated) VALUES (?, ?, 'queued', ?, ?, ?)"
+      (me wf id ++ [.text ps, .nat now, .nat now])
+    ring wake
+    return .obj [("id", .str id)]
+  | "status" => do
+    let row ← d.first "SELECT status, output, error FROM instances WHERE wf = ? AND id = ?" (me wf id) (fun st => do
+      let s ← colStr 0 st
+      let o ← colStr? 1 st
+      let e ← colStr? 2 st
+      let oj ← J.parseOpt o
+      return J.obj ([("status", .str (if s == "sleeping" then "waiting" else s))]
+        ++ (match oj with
+          | some v => [("output", v)]
+          | none => [])
+        ++ (match e with
+          | some m => [("error", J.obj [("name", .str "Error"), ("message", .str m)])]
+          | none => [])))
+    match row with
+    | some j => return j
+    | none => raiseMsg s!"找不到 Workflow 實例 {id}"
+  | "exists" => do
+    let r ← d.first "SELECT 1 FROM instances WHERE wf = ? AND id = ?" (me wf id) (colNat 0)
+    return .obj [("exists", .bool r.isSome)]
+  | "pause" => do
+    let _ ← d.run "UPDATE instances SET status = 'paused', updated = ? WHERE wf = ? AND id = ? AND status IN ('queued', 'sleeping', 'waiting', 'running')" (.nat now :: me wf id)
+    return .obj []
+  | "resume" => do
+    let _ ← d.run "UPDATE instances SET status = 'queued', updated = ? WHERE wf = ? AND id = ? AND status = 'paused'" (.nat now :: me wf id)
+    wakeUp
+  | "terminate" => do
+    let _ ← d.run "UPDATE instances SET status = 'terminated', updated = ? WHERE wf = ? AND id = ? AND status NOT IN ('complete', 'errored')" (.nat now :: me wf id)
+    return .obj []
+  | "restart" => do
+    let _ ← d.run "DELETE FROM steps WHERE wf = ? AND id = ?" (me wf id)
+    let _ ← d.run "DELETE FROM events WHERE wf = ? AND id = ?" (me wf id)
+    let _ ← d.run "UPDATE instances SET status = 'queued', output = NULL, error = NULL, wake_at = NULL, waiting_for = NULL, updated = ? WHERE wf = ? AND id = ?" (.nat now :: me wf id)
+    wakeUp
+  | "sendEvent" => do
+    let p ← io (q.at_ "payload").text
+    let _ ← d.run "INSERT INTO events (wf, id, type, payload) VALUES (?, ?, ?, ?)" (me wf id ++ [.text (q.getStr "type"), .text p])
+    let _ ← d.run "UPDATE instances SET status = 'queued', updated = ? WHERE wf = ? AND id = ? AND status = 'waiting' AND waiting_for = ?"
+      ([.nat now] ++ me wf id ++ [.text (q.getStr "type")])
+    wakeUp
+  | "step" => do
+    let r ← io (q.at_ "result").text
+    let _ ← d.run "INSERT OR REPLACE INTO steps VALUES (?, ?, ?, ?)" (me wf id ++ [.text (q.getStr "name"), .text r])
+    return .obj []
+  | o => raiseMsg s!"不支援的 Workflow 操作 {o}"
+
+/-- Takes the instances that can go on and marks them running. -/
+def takeReady (d : Db) (limit : Nat) : Co (List (String × String)) := do
+  let now ← io nowMs
+  let rows ← d.rows "SELECT wf, id FROM instances
+                 WHERE status = 'queued' OR (status IN ('sleeping', 'waiting') AND wake_at IS NOT NULL AND wake_at <= ?)
+                 ORDER BY updated LIMIT ?" [.nat now, .nat limit] (fun st => do
+    let w ← colStr 0 st
+    let i ← colStr 1 st
+    return (w, i))
+  for (w, i) in rows do
+    let _ ← d.run "UPDATE instances SET status = 'running', updated = ? WHERE wf = ? AND id = ?" (.nat now :: me w i)
+  return rows
+
+/-- What a replay needs: parameters, finished steps, events. -/
+def snapshot (d : Db) (wf id : String) (cls : Option String) : Co J := do
+  let row ← d.first "SELECT params, created FROM instances WHERE wf = ? AND id = ?" (me wf id) (fun st => do
+    let p ← colStr 0 st
+    let pj ← J.parseD p
+    let c ← colNat 1 st
+    return (pj, c))
+  let (params, created) := row.getD (.null, 0)
+  let steps ← d.rows "SELECT name, result FROM steps WHERE wf = ? AND id = ?" (me wf id) (fun st => do
+    let n ← colStr 0 st
+    let r ← colStr 1 st
+    let rj ← J.parseD r
+    return (n, rj))
+  let events ← d.rows "SELECT type, payload FROM events WHERE wf = ? AND id = ? ORDER BY seq" (me wf id) (fun st => do
+    let t ← colStr 0 st
+    let p ← colStr 1 st
+    let pj ← J.parseD p
+    return J.obj [("type", .str t), ("payload", pj)])
+  let now ← io nowMs
+  return .obj [("workflow", .str wf), ("id", .str id), ("params", params), ("timestamp", J.nat created), ("steps", .obj steps),
+    ("events", .arr events), ("now", J.nat now), ("className", J.opt cls)]
+
+def natP (j : J) : P := match j.nat? with
+  | some n => .nat n
+  | none => .null
+
+/-- Records how a run ended, unless it was paused or ended meanwhile. -/
+def finish (d : Db) (wf id : String) (r : Res J) : Co Unit := do
+  let cur ← d.first "SELECT status FROM instances WHERE wf = ? AND id = ?" (me wf id) (colStr 0)
+  if cur != some "running" then return ()
+  let now ← io nowMs
+  let set := fun (sql : String) (ps : List P) => (do
+    let _ ← d.run ("UPDATE instances SET " ++ sql ++ ", updated = ? WHERE wf = ? AND id = ?") (ps ++ [.nat now] ++ me wf id)
+    return () : Co Unit)
+  match r with
+  | .error e => do
+    io (logWarn s!"Workflow {wf}/{id} 執行失敗，2 秒後重試：{e.msg}")
+    set "status = 'sleeping', wake_at = ?" [.nat (now + 2000)]
+  | .ok r => match r.getStr "status" with
+    | "complete" => do
+      let o ← io (r.at_ "output").text
+      set "status = 'complete', output = ?, wake_at = NULL, waiting_for = NULL" [.text o]
+    | "sleeping" => set "status = 'sleeping', wake_at = ?, waiting_for = NULL" [natP (r.at_ "wakeAt")]
+    | "waiting" => set "status = 'waiting', wake_at = ?, waiting_for = ?" [natP (r.at_ "wakeAt"), P.ofOpt (r.getStr? "eventType")]
+    | _ => set "status = 'errored', error = ?" [.text ((r.getStr? "error").getD "未知的錯誤")]
+
+def runOne (s : Slot) (wf id : String) : Co Unit := do
+  let a ← io s.get
+  let cls := (List.find? (fun (w : J) => w.getStr "binding" == wf || w.getStr "name" == wf) (Wrangler.list a.cfg "workflows")).bind (fun w => w.getStr? "class_name")
+  let d := s.shared.workflows
+  let r ← (do
+    let snap ← snapshot d wf id cls
+    invoke a "workflow" snap : Co J).attempt
+  let _ ← (finish d wf id r).attempt
+  ring s.shared.wake
+
+/-- Hands instances to the Worker, 16 at a time, until the app is deleted. -/
+partial def loop (s : Slot) (running : IO.Ref Nat) : Co Unit := do
+  if (← io s.stopped.isSet.get) then return ()
+  let n ← io running.get
+  let ready ← (if n ≥ 16 then pure [] else takeReady s.shared.workflows (16 - n))
+  for (wf, id) in ready do
+    io (running.add 1)
+    spawn (do
+      let _ ← (runOne s wf id).attempt
+      io (running.modify (fun n => n - 1)))
+  if ready.isEmpty then s.shared.wake.waitMs 250
+  loop s running
+
+end Workflows

@@ -1,0 +1,301 @@
+/-!
+`env.AI.run`: passed on to any server that speaks OpenAI's API (Ollama, vLLM,
+OpenAI, …). Requests and tokens are counted per app and day, with limits.
+-/
+
+import Http
+import Db
+import Time
+
+structure Ai where
+  path : String
+  cfg : IO.Ref J
+  usage : Db
+  trust : Trust
+
+namespace Ai
+
+def fieldNames : List String := ["base_url", "api_key", "model", "embedding_model", "image_model", "speech_model",
+  "transcription_model", "daily_requests", "daily_tokens"]
+
+def fromEnv : IO J := do
+  let mut out : List (String × J) := []
+  for (k, v) in [("base_url", "BASE_URL"), ("api_key", "API_KEY"), ("model", "MODEL"), ("embedding_model", "EMBEDDING_MODEL"),
+      ("image_model", "IMAGE_MODEL"), ("speech_model", "SPEECH_MODEL"), ("transcription_model", "TRANSCRIPTION_MODEL")] do
+    match ← Fs.env? ("LEECLOUD_AI_" ++ v) with
+    | some s => out := out ++ [(k, .str s)]
+    | none => pure ()
+  return if out.any (fun p => p.1 == "base_url") then .obj out else .null
+
+def check (c : J) : Co Unit := do
+  match c.fields.find? (fun p => !(fieldNames.contains p.1)) with
+  | some (k, _) => bailMsg s!"unknown field `{k}`"
+  | none => pure ()
+  let b := c.getStr "base_url"
+  if !(b.startsWith "http://") && !(b.startsWith "https://") then
+    bailMsg "AI 後端的網址要是 http:// 或 https:// 開頭（例如 http://localhost:11434/v1）"
+
+def openAt (stateRoot : String) (trust : Trust) (dflt : J) : Co Ai := do
+  let path := stateRoot ++ "/ai.json"
+  let old ← io (Fs.read? path)
+  let c ← (match old with
+    | some t => (tryIO (J.parse t)).context "ai.json 讀不懂"
+    | none => if dflt.isNull then io fromEnv else pure dflt : Co J)
+  if !c.isNull then (check c).context "AI 的設定"
+  let d ← Db.openFile (stateRoot ++ "/ai-usage.sqlite")
+  let _ ← d.script "CREATE TABLE IF NOT EXISTS usage (app TEXT NOT NULL, day TEXT NOT NULL, requests INTEGER NOT NULL DEFAULT 0,
+               tokens INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (app, day));"
+  let r ← io (IO.mkRef c)
+  return ⟨path, r, d, trust⟩
+
+/-- For the admin pages, without the key. -/
+def describe (a : Ai) : IO J := do
+  let c ← a.cfg.get
+  if c.isNull then return .obj [("configured", .bool false)]
+  return .obj ([("configured", .bool true), ("base_url", c.at_ "base_url"), ("has_api_key", .bool (!(c.getStr "api_key").isEmpty))]
+    ++ ["model", "embedding_model", "image_model", "speech_model", "transcription_model"].map (fun k => (k, c.at_ k))
+    ++ [("daily_requests", J.nat (c.getNat "daily_requests" 0)), ("daily_tokens", J.nat (c.getNat "daily_tokens" 0))])
+
+def setCfg (a : Ai) (c : J) : Co Unit := do
+  check c
+  let old ← io a.cfg.get
+  let c := if (c.at_ "api_key").isNull && !(old.at_ "api_key").isNull then c.set "api_key" (old.at_ "api_key") else c
+  let t ← io c.pretty
+  Fs.writePrivate a.path t
+  io (a.cfg.set c)
+
+def clearCfg (a : Ai) : IO Unit := do
+  Fs.remove a.path
+  a.cfg.set .null
+
+/-- The use of the last `days` days, newest first. -/
+def usageOf (a : Ai) (days : Nat) : Co (List J) := do
+  let now ← io nowMs
+  let since := Time.date (now - (days - 1) * 86400000)
+  a.usage.rows "SELECT app, day, requests, tokens FROM usage WHERE day >= ? ORDER BY day DESC, app" [.text since] (fun st => do
+    let p ← colStr 0 st
+    let d ← colStr 1 st
+    let r ← colNat 2 st
+    let t ← colNat 3 st
+    return .obj [("app", .str p), ("day", .str d), ("requests", J.nat r), ("tokens", J.nat t)])
+
+/-- Before a call: there is a server, and the app has some of today left. -/
+def begin_ (a : Ai) (app : String) : Co J := do
+  let c ← io a.cfg.get
+  if c.isNull then bailMsg "還沒設定 AI 的後端（OpenAI 相容的端點，例如 http://localhost:11434/v1）"
+  let now ← io nowMs
+  let u ← a.usage.first "SELECT requests, tokens FROM usage WHERE app = ? AND day = ?" [.text app, .text (Time.date now)] (fun st => do
+    let r ← colNat 0 st
+    let t ← colNat 1 st
+    return (r, t))
+  let (req, tok) := u.getD (0, 0)
+  let mr := c.getNat "daily_requests" 0
+  let mt := c.getNat "daily_tokens" 0
+  if mr > 0 && req ≥ mr then bailMsg s!"{app} 今天的 AI 請求已達上限（{mr} 次）"
+  if mt > 0 && tok ≥ mt then bailMsg s!"{app} 今天的 AI 用量已達上限（{mt} tokens）"
+  return c
+
+def record (a : Ai) (app : String) (tokens : Nat) : Co Unit := do
+  let now ← io nowMs
+  let _ ← (a.usage.run "INSERT INTO usage (app, day, requests, tokens) VALUES (?, ?, 1, ?)
+             ON CONFLICT(app, day) DO UPDATE SET requests = requests + 1, tokens = tokens + excluded.tokens"
+    [.text app, .text (Time.date now), .nat tokens]).attempt
+  return ()
+
+def urlOf (c : J) (path : String) : String := (c.getStr "base_url").dropRightWhile' '/' ++ path
+
+def auth (c : J) : Headers :=
+  let k := c.getStr "api_key"
+  if k.isEmpty then [] else [("authorization", "Bearer " ++ k)]
+
+def okStatus (st : Nat) (path : String) (body : String) : Co Unit := do
+  if st < 200 || st > 299 then bailMsg s!"AI 後端回應 {st}（{path}）：{body.take 500}"
+
+/-- A call with JSON there and back. -/
+def ask (a : Ai) (c : J) (path : String) (body : J) : Co J := do
+  let t ← io body.text
+  let (st, _, s) ← fetchText a.trust "POST" (urlOf c path) (auth c ++ [("content-type", "application/json")]) (some t)
+  okStatus st path s
+  tryIO (J.parse s)
+
+/-- A call whose answer is bytes, given back in base64. -/
+def askBytes (a : Ai) (method url : String) (hs : Headers) (body : Option Buf) : Co (Nat × Buf) := do
+  let src ← (match body with
+    | some b => do
+      let n ← io b.len
+      let s ← io (bufSource b n)
+      pure (some s)
+    | none => pure none : Co (Option Source))
+  let (r, conn) ← fetch a.trust method url hs src
+  let b ← io Buf.new
+  let x ← (r.body.readInto b bigLimit).attempt
+  conn.close
+  ofRes x
+  return (r.status, b)
+
+def toB64 (b : Buf) : IO String := do
+  let o ← Buf.new
+  C.b64Enc (u o.h) (u b.h) (u 0)
+  let s ← o.text
+  o.free
+  b.free
+  return s
+
+def pick (c : J) (k model : String) : J := .str ((c.getStr? k).getD model)
+
+/-- The chosen fields of the inputs, as they are. -/
+def carry (inputs : J) (ks : List String) (body : J) : J :=
+  ks.foldl (fun (b : J) k => if inputs.has k then b.set k (inputs.at_ k) else b) body
+
+def messagesOf (inputs : J) : Option J :=
+  if inputs.has "messages" then some (inputs.at_ "messages")
+  else if inputs.has "prompt" then some (.arr [.obj [("role", .str "user"), ("content", inputs.at_ "prompt")]])
+  else none
+
+def image (a : Ai) (c : J) (app model : String) (inputs : J) : Co J := do
+  let body : J := .obj [("model", pick c "image_model" model), ("prompt", inputs.at_ "prompt"), ("n", J.nat 1), ("response_format", .str "b64_json")]
+  let body := match inputs.getNat? "width", inputs.getNat? "height" with
+    | some w, some h => body.set "size" (.str s!"{w}x{h}")
+    | _, _ => body
+  let res ← ask a c "/images/generations" body
+  record a app 0
+  let d := (res.at_ "data").items.getD 0 .null
+  match d.getStr? "b64_json", d.getStr? "url" with
+  | some s, _ => return .obj [("$leecloud_image", .str s)]
+  | none, some url => do
+    let (st, b) ← askBytes a "GET" url [] none
+    okStatus st url ""
+    let s ← io (toB64 b)
+    return .obj [("$leecloud_image", .str s)]
+  | none, none => raiseMsg "圖片後端沒有回傳 b64_json 或 url"
+
+def speech (a : Ai) (c : J) (app model : String) (inputs : J) : Co J := do
+  let body : J := .obj [("model", pick c "speech_model" model), ("input", inputs.at_ "prompt"),
+    ("voice", .str ((inputs.getStr? "voice").getD "alloy")), ("response_format", .str "mp3")]
+  let b ← io Buf.new
+  io (body.put b)
+  let (st, out) ← askBytes a "POST" (urlOf c "/audio/speech") (auth c ++ [("content-type", "application/json")]) (some b)
+  okStatus st "/audio/speech" ""
+  record a app 0
+  let s ← io (toB64 out)
+  return .obj [("audio", .str s)]
+
+def transcribe (a : Ai) (c : J) (app model : String) (inputs : J) : Co J := do
+  let audio ← io Buf.new
+  match inputs.at_ "audio" with
+  | .str s => scoped (fun t => do
+    io (t.put s)
+    needOk "audio 要是 base64 字串或位元組陣列" (C.b64Dec (u audio.h) (u t.h) (u 0) (u nowhere)))
+  | .arr xs => for x in xs do io (audio.putByte ((x.nat?).getD 0))
+  | _ => bailMsg "env.AI.run：語音轉文字需要 {audio: base64 | number[]}"
+  let x ← io (randomHex 16)
+  let bd := "leecloud" ++ x
+  let m := (c.getStr? "transcription_model").getD model
+  let b ← io Buf.new
+  io (do
+    b.put s!"--{bd}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{m}\r\n"
+    b.put s!"--{bd}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\nContent-Type: application/octet-stream\r\n\r\n"
+    b.putAll audio
+    audio.free
+    b.put s!"\r\n--{bd}--\r\n")
+  let (st, out) ← askBytes a "POST" (urlOf c "/audio/transcriptions") (auth c ++ [("content-type", "multipart/form-data; boundary=" ++ bd)]) (some b)
+  let s ← io out.text
+  io out.free
+  okStatus st "/audio/transcriptions" s
+  let j ← io (J.parseD s)
+  record a app 0
+  let t := j.getStr "text"
+  return .obj [("text", .str t), ("word_count", J.nat t.words.length)]
+
+def embed (a : Ai) (c : J) (app model : String) (inputs : J) : Co J := do
+  let res ← ask a c "/embeddings" (.obj [("model", pick c "embedding_model" model), ("input", inputs.at_ "text")])
+  record a app ((res.at_ "usage").getNat "total_tokens" 0)
+  let data := (res.at_ "data").items.map (fun d => d.at_ "embedding")
+  return .obj [("shape", .arr [J.nat data.length, J.nat ((data.getD 0 .null).items.length)]), ("data", .arr data)]
+
+def chat (a : Ai) (c : J) (app model : String) (inputs : J) : Co J := do
+  match messagesOf inputs with
+  | none => raiseMsg "env.AI.run：支援 {messages}/{prompt}（文字）、{text}（embedding）、圖片模型 {prompt}、TTS {prompt}、whisper {audio}"
+  | some ms => do
+    let body := carry inputs ["max_tokens", "temperature", "top_p", "tools", "seed"]
+      (.obj [("model", pick c "model" model), ("messages", ms), ("stream", .bool false)])
+    let res ← ask a c "/chat/completions" body
+    record a app ((res.at_ "usage").getNat "total_tokens" 0)
+    let msg := ((res.at_ "choices").items.getD 0 .null).at_ "message"
+    return .obj ([("response", .str (msg.getStr "content"))]
+      ++ (match msg.at_ "tool_calls" with
+        | .arr xs => [("tool_calls", J.arr xs)]
+        | _ => [])
+      ++ (if res.has "usage" then [("usage", res.at_ "usage")] else []))
+
+def run (a : Ai) (app model : String) (inputs : J) : Co J := do
+  let c ← begin_ a app
+  let l := model.toLower
+  let named := fun (ks : List String) => ks.any (fun k => k.isInfixOf l)
+  if inputs.has "text" then embed a c app model inputs
+  else if inputs.has "prompt" && named ["stable-diffusion", "flux", "sdxl", "dall-e", "image"] then image a c app model inputs
+  else if inputs.has "prompt" && named ["melotts", "tts", "speech"] then speech a c app model inputs
+  else if inputs.has "audio" || named ["whisper"] then transcribe a c app model inputs
+  else chat a c app model inputs
+
+/-- One line of the server's event stream in the form of Workers AI. True at `[DONE]`. -/
+def sseLine (l : String) (out : Buf) (tokens : IO.Ref Nat) : IO Bool := do
+  let l := l.trim
+  if !(l.startsWith "data:") then return false
+  let d := (l.drop 5).trim
+  if d == "[DONE]" then return true
+  let v ← J.parseD d
+  match (v.at_ "usage").getNat? "total_tokens" with
+  | some t => tokens.set t
+  | none => pure ()
+  let t := (((v.at_ "choices").items.getD 0 .null).at_ "delta").getStr "content"
+  if !t.isEmpty then
+    out.put "data: {\"response\":"
+    C.bufPutJson (u out.h) t
+    out.put "}\n\n"
+  return false
+
+partial def sseLines (inp out : Buf) (tokens : IO.Ref Nat) : IO Bool := do
+  match ← inp.find? 0 "\n" with
+  | none => return false
+  | some i => do
+    let l ← inp.str 0 i
+    inp.drop (i + 1)
+    if (← sseLine l out tokens) then return true
+    else sseLines inp out tokens
+
+/-- `{stream: true}`: the answer as it is written, as server-sent events. -/
+def runStream (a : Ai) (app model : String) (inputs : J) : Co Resp := do
+  let c ← begin_ a app
+  match messagesOf inputs with
+  | none => raiseMsg "串流只支援文字生成（messages 或 prompt）"
+  | some ms => do
+    let body := carry inputs ["max_tokens", "temperature", "top_p", "seed"]
+      (.obj [("model", pick c "model" model), ("messages", ms), ("stream", .bool true), ("stream_options", .obj [("include_usage", .bool true)])])
+    let t ← io body.text
+    let src ← io (textSource t)
+    let (r, conn) ← fetch a.trust "POST" (urlOf c "/chat/completions") (auth c ++ [("content-type", "application/json")]) (some src)
+    if r.status < 200 || r.status > 299 then
+      let s ← (r.body.text).attempt
+      conn.close
+      okStatus r.status "/chat/completions" (match s with
+        | .ok s => s
+        | .error _ => "")
+    let inp ← io Buf.new
+    let tokens ← io (IO.mkRef 0)
+    let done ← io (IO.mkRef false)
+    let next : Buf → Co Bool := fun out => do
+      if (← io done.get) then return false
+      let more ← r.body.next inp
+      let fin ← io (sseLines inp out tokens)
+      if fin || !more then
+        io (out.put "data: [DONE]\n\n")
+        io (done.set true)
+      return true
+    return ⟨200, [("content-type", "text/event-stream")], .stream ⟨next, none⟩ (do
+      conn.close
+      io inp.free
+      let n ← io tokens.get
+      record a app n), none, false⟩
+
+end Ai

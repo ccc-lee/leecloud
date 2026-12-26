@@ -1,0 +1,198 @@
+/-!
+The apps of the server, by name and by host. An app added or removed here is
+so everywhere at once: bindings, gateway, admin pages, certificates.
+-/
+
+import Gateway
+
+/-- Where an app comes from. -/
+inductive Kind where
+  /-- leecloud.toml. -/
+  | config
+  /-- Deployed with the full admin token: own code, every binding. -/
+  | managed
+  /-- `[dynamic]`: code run for somebody else. -/
+  | dynamic
+  /-- `[install]`: installed, with rights given by the installer. -/
+  | installed
+
+instance : BEq Kind := ⟨fun a b => match a, b with
+  | .config, .config => true
+  | .managed, .managed => true
+  | .dynamic, .dynamic => true
+  | .installed, .installed => true
+  | _, _ => false⟩
+instance : Inhabited Kind := ⟨.config⟩
+
+/-- Code nobody here vouches for: limited bindings, no `routes`. -/
+def Kind.restricted : Kind → Bool
+  | .dynamic => true
+  | .installed => true
+  | _ => false
+
+def Kind.text : Kind → String
+  | .config => "config"
+  | .managed => "managed"
+  | .dynamic => "dynamic"
+  | .installed => "installed"
+
+/-- A program beside the apps (`[[native]]`) that answers for its hosts. -/
+structure Side where
+  name : String
+  hosts : List String
+  port : Nat
+  answer : Req → Co Resp
+  /-- For the admin pages. -/
+  status : IO J
+
+structure Registry where
+  apps : IO.Ref (HashMap String Slot)
+  hosts : IO.Ref (HashMap String String)
+  kinds : IO.Ref (HashMap String Kind)
+  sides : IO.Ref (List Side)
+  /-- Hosts kept for leecloud itself (`[admin] host`). -/
+  reserved : IO.Ref (List String)
+  domain : Option DomainCfg
+
+def trimDots (s : String) : String := (s.dropWhile (fun c => c == '.')).dropRightWhile' '.'
+
+def firstLabel (h : String) : String := h.takeWhile (fun c => c != '.')
+
+def sorted (xs : List String) : List String := xs.mergeSort (fun a b => decide (a ≤ b))
+
+namespace Registry
+
+def new (domain : Option DomainCfg) : IO Registry := do
+  let a ← IO.mkRef HashMap.empty
+  let h ← IO.mkRef HashMap.empty
+  let k ← IO.mkRef HashMap.empty
+  let s ← IO.mkRef []
+  let r ← IO.mkRef []
+  return ⟨a, h, k, s, r, domain⟩
+
+def find (g : Registry) (name : String) : IO (Option Slot) := do
+  let m ← g.apps.get
+  return m.get? name
+
+def kind (g : Registry) (name : String) : IO Kind := do
+  let m ← g.kinds.get
+  return m.getD name .config
+
+/-- Every app, by name. -/
+def all (g : Registry) : IO (List Slot) := do
+  let m ← g.apps.get
+  return (sorted m.keys).filterMap (fun k => m.get? k)
+
+def count (g : Registry) (k : Kind) : IO Nat := do
+  let m ← g.kinds.get
+  let a ← g.apps.get
+  return ((m.toList.filter (fun p => p.2 == k && a.contains p.1)).length)
+
+/-- The hosts an app has a right to: its entry's, `routes`, `<name>.<base>`. -/
+def hostsFor (g : Registry) (s : Slot) (cfg : J) (restricted : Bool) : List String :=
+  let own := s.entry.hosts.map String.toLower
+  let rs := if restricted then [] else Wrangler.routeHosts cfg
+  let dom := match g.domain with
+    | none => []
+    | some d =>
+      let base := (trimDots d.base).toLower
+      (s.name ++ "." ++ base) :: (if d.root == some s.name then [base] else [])
+  sorted (own ++ rs ++ dom).eraseDups
+
+/-- A host belongs to one app. -/
+def checkHosts (g : Registry) (name : String) (hosts : List String) : Co Unit := do
+  let map ← io g.hosts.get
+  let res ← io g.reserved.get
+  let sides ← io g.sides.get
+  for h in hosts do
+    if res.contains h then bailMsg s!"網域 {h} 保留給 leecloud（例如管理介面）"
+    match map.get? h with
+    | some o => if o != name then bailMsg s!"網域 {h} 已經給了應用 {o}"
+    | none => pure ()
+    match sides.find? (fun s => s.hosts.contains h && s.name != name) with
+    | some s => bailMsg s!"網域 {h} 已經給了 native 應用 {s.name}"
+    | none => pure ()
+
+def setHosts (g : Registry) (name : String) (hosts : List String) : IO Unit :=
+  g.hosts.update (fun m => hosts.foldl (fun m h => m.insert h name) (m.filter (fun _ n => n != name)))
+
+def add (g : Registry) (s : Slot) (k : Kind) : Co Unit := do
+  let a ← io s.get
+  let hosts := g.hostsFor s a.cfg k.restricted
+  g.checkHosts s.name hosts
+  io (g.kinds.update (fun m => m.insert s.name k))
+  io (g.apps.update (fun m => m.insert s.name s))
+  io (g.setHosts s.name hosts)
+
+/-- After a new version: its `routes` may differ. -/
+def refresh (g : Registry) (s : Slot) : Co Unit := do
+  let a ← io s.get
+  let k ← io (g.kind s.name)
+  let hosts := g.hostsFor s a.cfg k.restricted
+  g.checkHosts s.name hosts
+  io (g.setHosts s.name hosts)
+
+def remove (g : Registry) (name : String) : IO (Option Slot) := do
+  let s ← g.find name
+  g.apps.update (fun m => m.erase name)
+  g.kinds.update (fun m => m.erase name)
+  g.setHosts name []
+  return s
+
+def addSide (g : Registry) (s : Side) : Co Unit := do
+  let old ← io (g.find s.name)
+  let sides ← io g.sides.get
+  if old.isSome || sides.any (fun x => x.name == s.name) then bailMsg s!"應用名稱重複：{s.name}"
+  let dom := match g.domain with
+    | some d => [s.name ++ "." ++ (trimDots d.base).toLower]
+    | none => []
+  let hosts := sorted (s.hosts.map String.toLower ++ dom).eraseDups
+  g.checkHosts s.name hosts
+  io (g.sides.set (sides ++ [{ s with hosts := hosts }]))
+
+/-- By host, else by its first label (`myapp.localhost` is `myapp`). -/
+def sideOf (g : Registry) (host : String) : IO (Option Side) := do
+  let sides ← g.sides.get
+  match sides.find? (fun s => s.hosts.contains host) with
+  | some s => return some s
+  | none => return sides.find? (fun s => s.name == firstLabel host)
+
+def slotOf (g : Registry) (host : String) : IO (Option Slot) := do
+  let m ← g.hosts.get
+  g.find ((m.get? host).getD (firstLabel host))
+
+def hostsOf (g : Registry) (name : String) : IO (List String) := do
+  let m ← g.hosts.get
+  return sorted (m.toList.filterMap (fun p => if p.2 == name then some p.1 else none))
+
+/-- Every host, the kept ones too (certificates are made for these). -/
+def allHosts (g : Registry) : IO (List String) := do
+  let m ← g.hosts.get
+  let s ← g.sides.get
+  let r ← g.reserved.get
+  return sorted (m.keys ++ (s.map (fun x => x.hosts)).flatten ++ r)
+
+def owns (g : Registry) (host : String) : IO Bool := do
+  let hs ← g.allHosts
+  return hs.contains host.toLower
+
+end Registry
+
+/-- The host a request names, without its port. -/
+def requestHost (req : Req) : String :=
+  let h := Headers.getD req.headers "host" ""
+  match h.lastIndexOf? ":" with
+  | some i => if (h.drop (i + 1)).all Char.isDigit then h.take i else h
+  | none => h
+
+/-- The shared entrance: the host picks the app. -/
+def edge (g : Registry) (req : Req) : Co Resp := do
+  let host := requestHost req
+  let low := host.toLower
+  match ← io (g.sideOf low) with
+  | some s => s.answer req
+  | none => match ← io (g.slotOf low) with
+    | some s => do
+      let a ← io s.get
+      handleReq a req
+    | none => return Resp.text 404 s!"leecloud：沒有應用對應到主機 {host}\n"

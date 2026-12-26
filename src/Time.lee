@@ -1,0 +1,190 @@
+/-!
+Dates (UTC) and cron expressions.
+-/
+
+import Rt
+
+namespace Time
+
+def pad (w n : Nat) : String :=
+  let s := toString n
+  String.replicate (w - s.length) '0' ++ s
+
+/-- The date from a year that starts in March, the day in it and its month. -/
+def monthDay (y doy mp : Nat) : Nat × Nat × Nat :=
+  let d := doy - (153 * mp + 2) / 5 + 1
+  if mp < 10 then (y, mp + 3, d) else (y + 1, mp - 9, d)
+
+/-- Year, month, day of a day number since 1970-01-01. -/
+def civil (days : Nat) : Nat × Nat × Nat :=
+  let z := days + 719468
+  let era := z / 146097
+  let doe := z - era * 146097
+  let yoe := (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+  let doy := doe - (365 * yoe + yoe / 4 - yoe / 100)
+  monthDay (yoe + era * 400) doy ((5 * doy + 2) / 153)
+
+def marchDay (y mp d : Nat) : Nat :=
+  let era := y / 400
+  let yoe := y - era * 400
+  let doy := (153 * mp + 2) / 5 + d - 1
+  era * 146097 + (yoe * 365 + yoe / 4 - yoe / 100 + doy) - 719468
+
+/-- The day number of a date (from 1970 on). -/
+def dayOf (y m d : Nat) : Nat := if m ≤ 2 then marchDay (y - 1) (m + 9) d else marchDay y (m - 3) d
+
+/-- `2026-12-26`. -/
+def date (ms : Nat) : String :=
+  let (y, m, d) := civil (ms / 86400000)
+  s!"{pad 4 y}-{pad 2 m}-{pad 2 d}"
+
+def clock (ms : Nat) : String :=
+  let s := ms / 1000 % 86400
+  s!"{pad 2 (s / 3600)}:{pad 2 (s / 60 % 60)}:{pad 2 (s % 60)}"
+
+/-- `2026-12-26T01:02:03.456Z`. -/
+def iso (ms : Nat) : String := s!"{date ms}T{clock ms}.{pad 3 (ms % 1000)}Z"
+/-- `2026-12-26T01:02:03Z`. -/
+def isoSecs (ms : Nat) : String := s!"{date ms}T{clock ms}Z"
+/-- `20261226-010203`. -/
+def compact (ms : Nat) : String := s!"{(date ms).replace "-" ""}-{(clock ms).replace ":" ""}"
+
+/-- 0 Sunday … 6 Saturday. -/
+def weekday (days : Nat) : Nat := (days + 4) % 7
+
+def months : List String := ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+def days : List String := ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+
+/-- `Sat, 26 Dec 2026 01:02:03 GMT`. -/
+def http (ms : Nat) : String :=
+  let n := ms / 86400000
+  let (y, m, d) := civil n
+  s!"{days.getD (weekday n) ""}, {pad 2 d} {months.getD (m - 1) ""} {y} {clock ms} GMT"
+
+def digits (s : String) : Option Nat := if s.isEmpty || !(s.all Char.isDigit) then none else s.toNat?
+
+/-- `2026-12-26T01:02:03(.456)(Z|+08:00)` or a bare date, in milliseconds. -/
+def parse (s : String) : Option Nat :=
+  let s := s.trim
+  match (s.take 10).splitOn "-" with
+  | [y, m, d] =>
+    match digits y, digits m, digits d with
+    | some y, some m, some d =>
+      if y < 1970 || m == 0 || m > 12 || d == 0 || d > 31 then none
+      else
+        let base := dayOf y m d * 86400000
+        let rest := s.drop 11
+        if rest.isEmpty then (if s.length == 10 then some base else none)
+        else
+          let hms := rest.take 8
+          let tail := rest.drop 8
+          let frac := if tail.startsWith "." then (tail.drop 1).takeWhile Char.isDigit else ""
+          let zone := if tail.startsWith "." then tail.drop (1 + frac.length) else tail
+          let ms := ((frac ++ "000").take 3).toNat?.getD 0
+          match (hms.splitOn ":").map digits with
+          | [some h, some mi, some se] =>
+            let t := base + ((h * 60 + mi) * 60 + se) * 1000 + ms
+            if zone == "Z" || zone == "z" || zone.isEmpty then some t
+            else match ((zone.drop 1).splitOn ":").map digits with
+              | [some zh, some zm] =>
+                let off := (zh * 60 + zm) * 60000
+                if zone.startsWith "-" then some (t + off) else some (t - off)
+              | _ => none
+          | _ => none
+    | _, _, _ => none
+  | _ => none
+
+end Time
+
+/-! ## Cron -/
+
+/-- A cron expression: the allowed values of each of the five fields. -/
+structure Cron where
+  min : List Nat
+  hour : List Nat
+  dom : List Nat
+  mon : List Nat
+  /-- 1 Sunday … 7 Saturday, as Cloudflare counts. -/
+  dow : List Nat
+
+instance : Inhabited Cron := ⟨⟨[], [], [], [], []⟩⟩
+
+namespace Cron
+
+def nameFrom (t : String) (i : Nat) : List String → Option Nat
+  | [] => none
+  | n :: ns => if n.toLower == t then some i else nameFrom t (i + 1) ns
+
+def nameIn (names : List String) (base : Nat) (s : String) : Option Nat :=
+  if s.length < 3 then none else nameFrom (s.toLower.take 3) base names
+
+def one (lo hi : Nat) (names : List String) (base : Nat) (s : String) : Option Nat :=
+  match (match Time.digits s with
+    | some n => some n
+    | none => nameIn names base s) with
+  | some n => if lo ≤ n && n ≤ hi then some n else none
+  | none => none
+
+def rangeFrom (a b step : Nat) : List Nat := (List.range ((b - a) / step + 1)).map (fun i => a + i * step)
+
+/-- One item of a field: `*`, `5`, `1-5`, each perhaps with `/2`. -/
+def item (lo hi : Nat) (names : List String) (base : Nat) (s : String) : Option (List Nat) :=
+  let (body, step) := match s.splitOn "/" with
+    | [b, k] => (b, (Time.digits k).getD 0)
+    | [b] => (b, 1)
+    | _ => (s, 0)
+  if step == 0 then none
+  else if body == "*" || body == "?" then some (rangeFrom lo hi step)
+  else match body.splitOn "-" with
+    | [a, b] => match one lo hi names base a, one lo hi names base b with
+      | some a, some b => if a ≤ b then some (rangeFrom a b step) else none
+      | _, _ => none
+    | [a] => match one lo hi names base a with
+      | some a => some (if s.contains '/' then rangeFrom a hi step else [a])
+      | none => none
+    | _ => none
+
+def field (lo hi : Nat) (names : List String) (base : Nat) (s : String) : Option (List Nat) :=
+  (s.splitOn ",").foldl (fun acc p => match acc, item lo hi names base p with
+    | some xs, some ys => some (xs ++ ys)
+    | _, _ => none) (some [])
+
+def parse (s : String) : Except String Cron :=
+  match s.words with
+  | [a, b, c, d, e] =>
+    match field 0 59 [] 0 a, field 0 23 [] 0 b, field 1 31 [] 0 c, field 1 12 Time.months 1 d, field 1 7 Time.days 1 e with
+    | some a, some b, some c, some d, some e => .ok ⟨a, b, c, d, e⟩
+    | none, _, _, _, _ => .error s!"分鐘看不懂：{a}"
+    | _, none, _, _, _ => .error s!"小時看不懂：{b}"
+    | _, _, none, _, _ => .error s!"日期看不懂：{c}"
+    | _, _, _, none, _ => .error s!"月份看不懂：{d}"
+    | _, _, _, _, none => .error s!"星期看不懂：{e}"
+  | _ => .error "要有 5 個欄位（分 時 日 月 星期）"
+
+def dayFits (c : Cron) (n : Nat) : Bool :=
+  let (_, m, d) := Time.civil n
+  c.mon.contains m && c.dom.contains d && c.dow.contains (Time.weekday n + 1)
+
+def firstMin (ms : List Nat) (from_ : Nat) : List Nat → Option Nat
+  | [] => none
+  | h :: rest => match ms.find? (fun m => decide (h * 60 + m ≥ from_)) with
+    | some m => some (h * 60 + m)
+    | none => firstMin ms from_ rest
+
+/-- The first minute of a day, from minute `from_` on, that fits. -/
+def inDay (c : Cron) (from_ : Nat) : Option Nat :=
+  let hs := (c.hour.filter (fun h => decide (h ≥ from_ / 60))).mergeSort (fun a b => decide (a ≤ b))
+  firstMin (c.min.mergeSort (fun a b => decide (a ≤ b))) from_ hs
+
+partial def nextFrom (c : Cron) (day fuel first : Nat) : Option Nat :=
+  if fuel == 0 then none
+  else match (if c.dayFits day then c.inDay first else none) with
+    | some m => some ((day * 1440 + m) * 60000)
+    | none => nextFrom c (day + 1) (fuel - 1) 0
+
+/-- The next time after `ms` (within about four years), in milliseconds. -/
+def next (c : Cron) (ms : Nat) : Option Nat :=
+  let start := ms / 60000 + 1
+  c.nextFrom (start / 1440) 1500 (start % 1440)
+
+end Cron

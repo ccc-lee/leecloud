@@ -1,0 +1,218 @@
+/-!
+Connections: a non-blocking socket (plain or TLS) with its input and output
+buffers. Reads and writes wait without blocking the other tasks.
+-/
+
+import Rt
+
+structure Conn where
+  h : Nat
+  fd : Nat
+  closed : IO.Ref Bool
+  /-- Bytes received and not read yet. -/
+  inp : Buf
+  /-- Bytes to send (`flush`). -/
+  out : Buf
+
+namespace Conn
+
+def ofFd (fd : Nat) : IO Conn := do
+  let h ← C.connNew (u fd)
+  let i ← C.connIn h
+  let o ← C.connOut h
+  let c ← IO.mkRef false
+  pure ⟨h.val, fd, c, ⟨i.val⟩, ⟨o.val⟩⟩
+
+/-- Closes the socket and frees the buffers; tasks waiting on it fail. -/
+def close (c : Conn) : Co Unit := do
+  let rt ← theRt
+  io (do
+    if !(← c.closed.get) then
+      c.closed.set true
+      rt.forget c.fd
+      C.connFree (u c.h))
+
+def closeIO (rt : Rt) (c : Conn) : IO Unit := do
+  if !(← c.closed.get) then
+    c.closed.set true
+    rt.forget c.fd
+    C.connFree (u c.h)
+
+def check (c : Conn) : Co Unit := do
+  if (← io c.closed.get) then bail ⟨499, "連線已經關閉"⟩
+
+/-- Runs a C step until it is done, waiting as it asks. -/
+partial def drive (c : Conn) (step : IO UInt64) : Co Nat := do
+  c.check
+  let r ← io step
+  if r.val == 1 then
+    waitFd c.fd 0
+    drive c step
+  else if r.val == 2 then
+    waitFd c.fd 1
+    drive c step
+  else if r.val == 3 then
+    let e ← io (cErr "連線錯誤")
+    raise ⟨502, e.msg⟩
+  else return r.val
+
+/-- Receives some more bytes; false at the end of the stream. -/
+def fill (c : Conn) : Co Bool := do
+  let r ← drive c (C.connFill (u c.h) (u 65536))
+  return r != 0
+
+/-- Whether there is input, receiving some when there is none yet. -/
+def ready (c : Conn) : Co Bool := do
+  let n ← io c.inp.len
+  if n > 0 then return true
+  c.fill
+
+/-- Sends everything in the output buffer. -/
+def flush (c : Conn) : Co Unit := do
+  let _ ← drive c (C.connFlush (u c.h))
+  return ()
+
+def send (c : Conn) (s : String) : Co Unit := do
+  io (c.out.put s)
+  c.flush
+
+/-- Receives until `s` is in the input; its position. -/
+partial def waitFor (c : Conn) (s : String) (start limit : Nat) : Co (Option Nat) := do
+  match ← io (c.inp.find? start s) with
+  | some i => return some i
+  | none =>
+    let n ← io c.inp.len
+    if n > limit then bail ⟨431, "標頭太長"⟩
+    if (← c.fill) then c.waitFor s (n - Nat.min n s.length) limit
+    else return none
+
+/-- One line (without its `\r\n`), for text protocols. -/
+def line (c : Conn) : Co String := do
+  match ← c.waitFor "\n" 0 65536 with
+  | none => raise ⟨502, "對方關閉了連線"⟩
+  | some i => io (do
+    let s ← c.inp.str 0 i
+    c.inp.drop (i + 1)
+    return if s.endsWith "\r" then s.dropRight 1 else s)
+
+/-- The bytes both ways until one side ends (WebSocket). -/
+partial def pump (a b : Conn) : Co Unit := do
+  let n ← io a.inp.len
+  if n > 0 then
+    let _ ← io (b.out.take a.inp n)
+    b.flush
+  if (← a.fill) then a.pump b
+
+/-- Connects two connections to each other until either ends, then closes both. -/
+def splice (a b : Conn) : Co Unit := do
+  let rt ← theRt
+  let bell ← io Bell.new
+  let left ← io (IO.mkRef false)
+  let one := fun (x y : Conn) => (do
+    let _ ← (x.pump y).attempt
+    x.close
+    y.close
+    io (left.set true)
+    ring bell : Co Unit)
+  spawn (one b a)
+  one a b
+  let _ := rt
+  if !(← io left.get) then bell.wait
+
+end Conn
+
+/-- Accepts connections until the listener closes, each handled by `f` in
+its own task. -/
+partial def acceptLoop (lfd : Nat) (stop : Stop) (f : Conn → String → Co Unit) : Co Unit := do
+  waitFd lfd 0
+  if (← io stop.isSet.get) then return ()
+  let r ← io (C.accept (u lfd))
+  if r.val ≥ 2 then
+    let peer ← io C.peer
+    let c ← io (Conn.ofFd (r.val - 2))
+    spawn ((do
+      let _ ← (f c peer).attempt
+      c.close) : Co Unit)
+    acceptLoop lfd stop f
+  else if r.val == 1 then
+    let e ← io (cErr "accept")
+    io (C.eprint (e.msg ++ "\n"))
+    sleepMs 100
+    acceptLoop lfd stop f
+  else acceptLoop lfd stop f
+
+def listenOn (host : String) (port : Nat) : Co Nat := do
+  let r ← io (C.listenTcp host (u port))
+  if r.val == 0 then
+    let e ← io (cErr s!"無法監聽 {host}:{port}")
+    bail e
+  return r.val - 1
+
+/-- Stops listening and wakes the accept loop. -/
+def closeListener (fd : Nat) (stop : Stop) : Co Unit := do
+  let rt ← theRt
+  io (stop.isSet.set true)
+  io (rt.forget fd)
+  io (C.fdClose (u fd))
+
+def dialUnix (path : String) : Co Conn := do
+  let r ← io (C.connectUnix path)
+  if r.val == 0 then
+    let e ← io (cErr "連不到 Worker 程序")
+    bail ⟨502, e.msg⟩
+  io (Conn.ofFd (r.val - 1))
+
+partial def readAllFd (fd : Nat) (b : Buf) (off : Nat) : Co Unit := do
+  waitFd fd 0
+  let r ← io (C.fdRead (u fd) (u b.h))
+  if r.val == 0 then return ()
+  readAllFd fd b 0
+
+/-- The addresses of a host name. -/
+def lookupHost (host : String) : Co (List String) := do
+  if (← io (C.isIp host)).val != 0 then return [host]
+  if host == "localhost" || host.endsWith ".localhost" then return ["127.0.0.1", "::1"]
+  let r ← io (C.resolve host)
+  if r.val == 0 then
+    let e ← io (cErr s!"查不到 {host}")
+    bail e
+  let fd := r.val - 1
+  let rt ← theRt
+  let text ← scoped (fun b => (do
+    readAllFd fd b 0
+    io b.text).finally (do
+      rt.forget fd
+      C.fdClose (u fd)))
+  if text.startsWith "!" then bail ⟨502, s!"查不到 {host}：{text.drop 1}"⟩
+  let ips := (text.splitOn "\n").filter (fun s => !s.isEmpty)
+  if ips.isEmpty then bail ⟨502, s!"查不到 {host}"⟩
+  return ips.eraseDups
+
+/-- Connects to one of the addresses, the first that answers. -/
+def connectAny (host : String) (port ms : Nat) : List String → Co Conn
+  | [] => raise ⟨502, s!"連不上 {host}:{port}"⟩
+  | ip :: rest => do
+    let r ← io (C.connectTcp ip (u port))
+    if r.val == 0 then connectAny host port ms rest
+    else do
+      let c ← io (Conn.ofFd (r.val - 1))
+      let ok ← (timeout ms (waitFd c.fd 1)).attempt
+      let good ← io (C.connectDone (u c.fd))
+      let up := match ok with
+        | .ok (some _) => good.val == 1
+        | _ => false
+      if up then return c
+      let why ← io C.err
+      c.close
+      if rest.isEmpty then bail ⟨502, s!"連不上 {host}:{port}（{why}）"⟩
+      connectAny host port ms rest
+
+def dialTcp (host : String) (port : Nat) : Co Conn := do
+  let ips ← lookupHost host
+  connectAny host port 10000 ips
+
+/-- Makes a connection speak TLS as the client; `ca` is extra PEM to trust. -/
+def Conn.startTls (c : Conn) (host ca : String) (insecure : Bool) : Co Unit := do
+  let _ ← io (C.connConnectTls (u c.h) host ca (u (if insecure then 1 else 0)))
+  let _ ← c.drive (C.connHandshake (u c.h))
+  return ()

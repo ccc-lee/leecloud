@@ -1,0 +1,193 @@
+/-!
+Sending mail (`send_email`) through an SMTP server. As with Cloudflare, only
+to addresses that were set up as recipients, and within what the binding says.
+-/
+
+import Conn
+import Json
+import Fs
+
+structure Mailer where
+  path : String
+  cfg : IO.Ref J
+  trustCa : String
+
+namespace Email
+
+def same (a b : String) : Bool := a.trim.toLower == b.trim.toLower
+
+/-- `name@host` without anything that could end an SMTP command. -/
+def validAddr (s : String) : Bool :=
+  let s := s.trim
+  match s.splitOn "@" with
+  | [a, b] => !a.isEmpty && !b.isEmpty && s.all (fun c => c.toNat > 32 && c.toNat != 127 && c != '<' && c != '>' && c != ',' && c != ';')
+  | _ => false
+
+def needAddr (s : String) : Co Unit := do
+  if !(validAddr s) then bailMsg s!"不是有效的電子郵件地址：{s}"
+
+/-- The settings with their defaults, or why they can't be. -/
+def check (c : J) : Co J := do
+  let sh : List String := ["host", "port", "security", "username", "password", "from", "recipients"]
+  match c.fields.find? (fun p => !(sh.contains p.1)) with
+  | some (k, _) => bailMsg s!"unknown field `{k}`"
+  | none => pure ()
+  if (c.getStr "host").trim.isEmpty then bailMsg "要填 SMTP 伺服器"
+  let c := if (c.getNat? "port").isNone then c.set "port" (J.nat 587) else c
+  let c := if (c.getStr? "security").isNone then c.set "security" (.str "starttls") else c
+  let s := c.getStr "security"
+  if s != "tls" && s != "starttls" && s != "none" then bailMsg s!"security 要是 tls、starttls 或 none（{s}）"
+  if s == "none" && !(["localhost", "127.0.0.1", "::1"].contains (c.getStr "host")) then
+    bailMsg "不加密（none）只能用在本機的 SMTP 伺服器，請用 tls 或 starttls"
+  needAddr (c.getStr "from")
+  for r in c.getStrs "recipients" do needAddr r
+  return c
+
+def openAt (stateRoot ca : String) (dflt : J) : Co Mailer := do
+  let path := stateRoot ++ "/email.json"
+  let old ← io (Fs.read? path)
+  let c ← (match old with
+    | some t => (tryIO (J.parse t)).context "email.json 讀不懂"
+    | none => pure dflt : Co J)
+  let c ← (if c.isNull then pure c else (check c).context "寄信的設定")
+  let r ← io (IO.mkRef c)
+  return ⟨path, r, ca⟩
+
+/-- The settings for the admin pages, without the password. -/
+def describe (m : Mailer) : IO J := do
+  let c ← m.cfg.get
+  if c.isNull then return .obj [("configured", .bool false)]
+  return .obj [("configured", .bool true), ("host", c.at_ "host"), ("port", c.at_ "port"), ("security", c.at_ "security"),
+    ("username", c.at_ "username"), ("has_password", .bool (!(c.getStr "password").isEmpty)), ("from", c.at_ "from"),
+    ("recipients", J.strs (c.getStrs "recipients"))]
+
+/-- New settings; a password that is left out stays. -/
+def setCfg (m : Mailer) (c : J) : Co Unit := do
+  let c ← check c
+  let old ← io m.cfg.get
+  let c := if (c.at_ "password").isNull && !(old.at_ "password").isNull then c.set "password" (old.at_ "password") else c
+  let t ← io c.pretty
+  Fs.writePrivate m.path t
+  io (m.cfg.set c)
+
+def clearCfg (m : Mailer) : IO Unit := do
+  Fs.remove m.path
+  m.cfg.set .null
+
+/-! ## SMTP -/
+
+/-- A reply: its code and text, all lines. -/
+partial def reply (c : Conn) (acc : String) : Co (Nat × String) := do
+  let l ← c.line
+  let acc := if acc.isEmpty then l else acc ++ "\n" ++ l
+  if (l.drop 3).startsWith "-" then reply c acc
+  else return (((l.take 3).toNat?).getD 0, acc)
+
+/-- Sends a command and wants a reply below 400. -/
+def cmd (c : Conn) (s : String) : Co String := do
+  c.send (s ++ "\r\n")
+  let (n, t) ← reply c ""
+  if n < 200 || n ≥ 400 then bailMsg s!"SMTP 伺服器拒絕：{t}"
+  return t
+
+def b64 (s : String) : IO String := do
+  let a ← Buf.new
+  a.put s
+  let o ← Buf.new
+  C.b64Enc (u o.h) (u a.h) (u 0)
+  let r ← o.text
+  a.free
+  o.free
+  return r
+
+/-- `AUTH PLAIN`: the parts are separated by NUL. -/
+def plainAuth (user pass : String) : IO String := do
+  let a ← Buf.new
+  a.putByte 0
+  a.put user
+  a.putByte 0
+  a.put pass
+  let o ← Buf.new
+  C.b64Enc (u o.h) (u a.h) (u 0)
+  let r ← o.text
+  a.free
+  o.free
+  return r
+
+/-- The message with `\r\n` line ends and dots doubled at line starts. -/
+partial def putData (raw out : Buf) (i : Nat) : IO Unit := do
+  let n ← raw.len
+  if i < n then
+    let e := ((← raw.find? i "\n")).getD n
+    let cr ← (if e > i then raw.get (e - 1) else pure 0)
+    let e' := if cr == 13 && e < n then e - 1 else e
+    let c ← raw.get i
+    if c == 46 then out.put "."
+    out.putBuf raw i (e' - i)
+    out.put "\r\n"
+    putData raw out (e + 1)
+
+def talk (c : Conn) (cfg : J) (ca : String) (to : List String) (raw : Buf) : Co Unit := do
+  let host := cfg.getStr "host"
+  let sec := cfg.getStr "security"
+  if sec == "tls" then c.startTls host ca false
+  let (n, t) ← reply c ""
+  if n != 220 then bailMsg s!"SMTP 伺服器拒絕：{t}"
+  let hello ← cmd c "EHLO leecloud"
+  let hello ← (if sec == "starttls" then do
+      let _ ← cmd c "STARTTLS"
+      c.startTls host ca false
+      cmd c "EHLO leecloud"
+    else pure hello : Co String)
+  let user := cfg.getStr "username"
+  if !user.isEmpty then
+    let pass := cfg.getStr "password"
+    if ("LOGIN").isInfixOf hello && !(("PLAIN").isInfixOf hello) then
+      let _ ← cmd c "AUTH LOGIN"
+      let x ← io (b64 user)
+      let _ ← cmd c x
+      let y ← io (b64 pass)
+      let _ ← cmd c y
+      pure ()
+    else
+      let x ← io (plainAuth user pass)
+      let _ ← cmd c ("AUTH PLAIN " ++ x)
+      pure ()
+  let _ ← cmd c s!"MAIL FROM:<{(cfg.getStr "from").trim}>"
+  for t in to do
+    let _ ← cmd c s!"RCPT TO:<{t.trim}>"
+  let _ ← cmd c "DATA"
+  io (putData raw c.out 0)
+  let _ ← cmd c "."
+  let _ ← (cmd c "QUIT").attempt
+  return ()
+
+/-- Sends a MIME message. `binding`: the app's `send_email` entry (`null` for
+a test from the admin pages). -/
+def send (m : Mailer) (binding : J) (from_ : String) (to : List String) (raw : Buf) : Co Unit := do
+  let cfg ← io m.cfg.get
+  if cfg.isNull then bailMsg "還沒設定寄信（SMTP），請先在設定裡填寄信的帳號"
+  if to.isEmpty then bailMsg "沒有收件人"
+  for t in to do
+    if !((cfg.getStrs "recipients").any (same t)) then bailMsg s!"{t} 不是驗證過的收件地址（只能寄給設定裡的收件地址）"
+    match binding.getStr? "destination_address" with
+    | some d => if !(same d t) then bailMsg s!"這個綁定只能寄給 {d}"
+    | none => pure ()
+    let allowed := binding.getStrs "allowed_destination_addresses"
+    if !allowed.isEmpty && !(allowed.any (same t)) then bailMsg s!"{t} 不在這個綁定的 allowed_destination_addresses 裡"
+  let senders := binding.getStrs "allowed_sender_addresses"
+  if !senders.isEmpty && !(senders.any (same from_)) then bailMsg s!"{from_} 不在這個綁定的 allowed_sender_addresses 裡"
+  needAddr from_
+  let n ← io raw.len
+  if n > 26214400 then bailMsg "信件太大（上限 25 MB）"
+  let r ← (timeout 60000 (do
+    let c ← dialTcp (cfg.getStr "host") (cfg.getNat "port" 587)
+    let r ← (talk c cfg m.trustCa to raw).attempt
+    c.close
+    ofRes r)).attempt
+  match r with
+  | .ok (some _) => return ()
+  | .ok none => raiseMsg "SMTP 伺服器太久沒有回應"
+  | .error e => raiseMsg s!"SMTP 伺服器拒絕或連不上: {e.msg}"
+
+end Email

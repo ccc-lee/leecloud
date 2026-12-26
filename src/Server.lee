@@ -1,0 +1,159 @@
+/-!
+The whole server: the apps, the bindings API, the entrances, and the end.
+-/
+
+import Bindings
+import Background
+
+namespace Server
+
+/-- The version of the layout of the data folder. -/
+def stateFormat : Nat := 1
+
+def checkFormat (root : String) : Co Unit := do
+  let f := root ++ "/VERSION"
+  match ← io (Fs.read? f) with
+  | none => Fs.write f s!"{stateFormat}\n"
+  | some t => match t.trim.toNat? with
+    | none => bailMsg s!"{f} 的內容不對"
+    | some v => if v > stateFormat then bailMsg s!"{root} 是新版 leecloud 寫的資料（格式 {v}），這版只認得到 {stateFormat}；請升級 leecloud"
+
+/-- Writes the runtime carried in the executable; the path of `host.mjs`. -/
+def writeRuntime (root : String) : Co String := do
+  let dir := root ++ "/runtime"
+  Fs.mkdirs dir
+  let n ← io C.embedCount
+  for i in List.range n.val do
+    let name ← io (C.embedName (u i))
+    if name.startsWith "runtime/" then
+      scoped (fun b => do
+        io (C.embedGet (u i) (u b.h))
+        Fs.writeBuf (root ++ "/" ++ name) b 420)
+  return dir ++ "/host.mjs"
+
+/-- Whether this Node's permission model covers the network (25 and later). -/
+def nodeHasNet (node : String) : Co Bool := do
+  let env ← io (passEnv ["PATH", "HOME"])
+  match ← (runCmd { Cmd.of [node, "--version"] with env := env } "").attempt with
+  | .ok (_, out, _) => return decide ((((out.trim.dropWhile (fun c => c == 'v')).takeWhile Char.isDigit).toNat?).getD 0 ≥ 25)
+  | .error _ => return false
+
+def shownHost (bind : String) : String := if bind == "0.0.0.0" then "localhost" else bind
+
+/-- Answers a request with the app's current version. -/
+def slotHandler (s : Slot) (req : Req) : Co Resp := do
+  let a ← io s.get
+  handleReq a req
+
+def extraCa : IO String := do
+  match ← Fs.env? "LEECLOUD_CA_FILE" with
+  | none => return ""
+  | some f => return (← Fs.read? f).getD ""
+
+/-- Waits until no request is being answered, at most `ms`. -/
+partial def drain (active : IO.Ref Nat) (deadline : Nat) : Co Bool := do
+  let n ← io active.get
+  if n == 0 then return true
+  let now ← io nowMs
+  if now ≥ deadline then return false
+  sleepMs 20
+  drain active deadline
+
+partial def hourly (x : Co Unit) : Co Unit := do
+  let _ ← x.attempt
+  sleepMs 3600000
+  hourly x
+
+def run (cfg : ServeCfg) (dev : Bool) : Co Unit := do
+  Fs.mkdirs cfg.stateDir
+  let root ← io (Fs.realD cfg.stateDir)
+  checkFormat root
+  let trusted ← Trusted.new cfg.trusted
+  let hostJs ← writeRuntime root
+  let pid ← io C.pid
+  let tmp ← io (Fs.env? "TMPDIR")
+  let sockDir := s!"{(tmp.getD "/tmp").dropRightWhile' '/'}/leecloud-{pid.val}"
+  io (Fs.removeAll sockDir)
+  Fs.mkdirs sockDir
+  let _ ← io (C.chmod sockDir (u 448))
+  let bfd ← io (C.listenUnix (sockDir ++ "/bindings.sock"))
+  if bfd.val == 0 then
+    let e ← io (cErr "無法監聽綁定 API 的 socket")
+    bail e
+  let ca ← io extraCa
+  let net ← nodeHasNet cfg.node
+  let ctx : Ctx := ⟨root, cfg.node, net, hostJs, sockDir, dev, [], cfg.idleTimeout, trusted, ⟨ca, false⟩, none⟩
+  let reg ← io (Registry.new cfg.domain)
+  let queues ← Queues.openAt (root ++ "/queues.sqlite")
+  let analytics ← Analytics.openAt (root ++ "/analytics.sqlite")
+  spawn (hourly analytics.purgeOld)
+  let mailer ← Email.openAt root ca cfg.email
+  let ai ← Ai.openAt root ctx.trust cfg.ai
+  let hub : Hub := ⟨reg, queues, analytics, mailer, ai, fun _ => raiseMsg "Images 還沒做", fun _ => raiseMsg "Images 還沒做"⟩
+  let never ← io Stop.new
+  let quiet ← io (IO.mkRef 0)
+  spawn (serve ⟨false, false, quiet, never⟩ (bfd.val - 1) (bindingsApi hub))
+  let stop ← io Stop.new
+  let active ← io (IO.mkRef 0)
+  let pub : ServerOpts := ⟨false, cfg.compression, active, stop⟩
+  let mut slots : List Slot := []
+  for e in cfg.apps do
+    let name ← appName e
+    if slots.any (fun s => s.name == name) then bailMsg s!"應用名稱重複：{name}"
+    let s ← Slot.create e ctx e.path
+    slots := slots ++ [s]
+  for s in slots do
+    reg.add s .config
+  let mut fds : List Nat := []
+  for s in slots do
+    let a ← io s.get
+    let host := match cfg.domain with
+      | some d => s.name ++ "." ++ d.base
+      | none => s.name ++ ".localhost"
+    let edgeUrl := (cfg.edge.map (fun p => s!"http://{host}:{p}")).getD ""
+    match s.entry.port with
+    | some port => do
+      let l ← listenOn cfg.bind port
+      fds := fds ++ [l]
+      spawn (serve pub l (slotHandler s))
+      io (logInfo s!"[{s.name}] http://{shownHost cfg.bind}:{port}{if edgeUrl.isEmpty then "" else "、" ++ edgeUrl}  ({a.dir})")
+    | none => if !edgeUrl.isEmpty then io (logInfo s!"[{s.name}] edge：{edgeUrl}  ({a.dir})")
+    Background.restart s queues
+    let running ← io (IO.mkRef 0)
+    spawn (Workflows.loop s running)
+  match cfg.edge with
+  | some port => do
+    let l ← listenOn cfg.bind port
+    fds := fds ++ [l]
+    spawn (serve pub l (edge reg))
+    io (logInfo s!"edge：http://<應用名稱>.localhost:{port}（依 Host 分派）")
+  | none => pure ()
+  -- until a signal
+  let rt ← theRt
+  let asked ← io Stop.new
+  io (rt.onStop.set (rt.setStop asked))
+  if !(← io asked.isSet.get) then asked.bell.wait
+  io (logInfo s!"收到結束訊號：停止接受新請求，最多等 {cfg.shutdownTimeout} 秒讓進行中的請求做完")
+  for l in fds do closeListener l stop
+  let now ← io nowMs
+  let clean ← drain active (now + cfg.shutdownTimeout * 1000)
+  if !clean then io (logWarn "還有請求沒做完，強制結束")
+  let all ← io reg.all
+  for s in all do
+    let bg ← io s.background.get
+    bg.set
+    s.stopped.set
+    let a ← io s.get
+    match a.pool with
+    | some p => p.close
+    | none => pure ()
+    io s.shared.logs.flush
+  for s in all do
+    let a ← io s.get
+    match a.pool with
+    | some p => p.join 30
+    | none => pure ()
+  io (Fs.removeAll sockDir)
+  io (logInfo "已結束")
+
+end Server

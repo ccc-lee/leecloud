@@ -1,0 +1,166 @@
+/-!
+Queues, for the whole server: one app sends, another (or the same) receives.
+Messages wait in SQLite; a consumer gets them in batches by size and age.
+-/
+
+import Gateway
+
+structure Queues where
+  db : Db
+  bell : Bell
+
+/-- A batch not settled within this time is handed out again. -/
+def leaseMs : Nat := 300000
+
+namespace Queues
+
+def openAt (path : String) : Co Queues := do
+  let d ← Db.openFile path
+  let _ ← d.script "CREATE TABLE IF NOT EXISTS messages (
+               id TEXT PRIMARY KEY, queue TEXT NOT NULL, body TEXT NOT NULL, content_type TEXT NOT NULL,
+               attempts INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL, visible_at INTEGER NOT NULL);
+             CREATE INDEX IF NOT EXISTS idx_messages_queue ON messages(queue, visible_at);"
+  let b ← io Bell.new
+  return ⟨d, b⟩
+
+/-- Messages: `{body, contentType, delaySeconds}`; how many. -/
+def send (q : Queues) (queue : String) (ms : List J) : Co Nat := do
+  let now ← io nowMs
+  q.db.tx (do
+    for m in ms do
+      let id ← io (randomHex 16)
+      let _ ← q.db.run "INSERT INTO messages VALUES (?, ?, ?, ?, 0, ?, ?)" [.text id, .text queue,
+        .text ((m.getStr? "body").getD "null"), .text ((m.getStr? "contentType").getD "json"), .nat now,
+        .nat (now + m.getNat "delaySeconds" 0 * 1000)]
+    pure ())
+  ring q.bell
+  return ms.length
+
+/-- Drops the messages of the queues whose name starts with `pre`. -/
+def purgePrefix (q : Queues) (pre : String) : Co Unit := do
+  let _ ← q.db.run "DELETE FROM messages WHERE substr(queue, 1, length(?1)) = ?1" [.text pre]
+  return ()
+
+/-- How many messages each queue holds. -/
+def depth (q : Queues) : Co (List (String × Nat)) :=
+  q.db.rows "SELECT queue, COUNT(*) FROM messages GROUP BY queue ORDER BY queue" [] (fun st => do
+    let n ← colStr 0 st
+    let k ← colNat 1 st
+    return (n, k))
+
+/-- Takes up to `n` messages out of sight for `hide` milliseconds. -/
+def take (q : Queues) (queue : String) (n hide : Nat) (f : String → String → String → Nat → Nat → IO J) : Co (List J) := do
+  let now ← io nowMs
+  let rows ← q.db.rows "SELECT id, body, content_type, attempts, created FROM messages WHERE queue = ? AND visible_at <= ? ORDER BY visible_at, created LIMIT ?"
+    [.text queue, .nat now, .nat n] (fun st => do
+      let id ← colStr 0 st
+      let body ← colStr 1 st
+      let ct ← colStr 2 st
+      let at_ ← colNat 3 st
+      let cr ← colNat 4 st
+      let j ← f id body ct (at_ + 1) cr
+      return (id, j))
+  for (id, _) in rows do
+    let _ ← q.db.run "UPDATE messages SET attempts = attempts + 1, visible_at = ? WHERE id = ?" [.nat (now + hide), .text id]
+  return rows.map (·.2)
+
+/-- For a consumer outside (`http_pull`). -/
+def pull (q : Queues) (queue : String) (n hide : Nat) : Co (List J) :=
+  q.take queue n hide (fun id body ct at_ cr => do
+    let b ← J.parseOpt (if ct == "json" then some body else none)
+    return .obj [("id", .str id), ("lease_id", .str id), ("content_type", .str ct),
+      ("body", b.getD (.str body)),
+      ("attempts", J.nat at_), ("timestamp_ms", J.nat cr)])
+
+def lease (q : Queues) (queue : String) (n : Nat) : Co (List J) :=
+  q.take queue n leaseMs (fun id body ct at_ cr => pure (.obj [("id", .str id), ("body", .str body), ("contentType", .str ct),
+    ("attempts", J.nat at_), ("timestamp", J.nat cr)]))
+
+/-- The answers of a consumer outside: done, or again after some seconds. -/
+def ackPulled (q : Queues) (acks : List String) (retries : List (String × Nat)) : Co (Nat × Nat) := do
+  let mut a := 0
+  for id in acks do
+    let c ← q.db.run "DELETE FROM messages WHERE id = ?" [.text id]
+    a := a + c
+  let now ← io nowMs
+  let mut r := 0
+  for (id, delay) in retries do
+    let c ← q.db.run "UPDATE messages SET visible_at = ? WHERE id = ?" [.nat (now + delay * 1000), .text id]
+    r := r + c
+  return (a, r)
+
+/-- Ends a message, or puts it back for `retry` seconds later; after too many
+tries it goes to the dead letter queue. -/
+def settle (q : Queues) (c : J) (id : String) (retry : Option Nat) : Co Unit := do
+  match retry with
+  | none => do
+    let _ ← q.db.run "DELETE FROM messages WHERE id = ?" [.text id]
+    return ()
+  | some delay => do
+    let now ← io nowMs
+    let n ← q.db.first "SELECT attempts FROM messages WHERE id = ?" [.text id] (colNat 0)
+    let tries := n.getD 0
+    if tries > c.getNat "max_retries" 3 then
+      let dlq := c.getStr? "dead_letter_queue"
+      let _ ← (match dlq with
+        | some d => q.db.run "UPDATE messages SET queue = ?, attempts = 0, visible_at = ? WHERE id = ?" [.text d, .nat now, .text id]
+        | none => q.db.run "DELETE FROM messages WHERE id = ?" [.text id])
+      io (logWarn s!"佇列 {c.getStr "queue"} 的訊息 {id} 重試 {tries} 次仍失敗，{match dlq with | some d => "移到 " ++ d | none => "丟棄"}")
+    else
+      let _ ← q.db.run "UPDATE messages SET visible_at = ? WHERE id = ?" [.nat (now + delay * 1000), .text id]
+      pure ()
+
+/-- `1.5` as milliseconds. -/
+def secsToMs (s : String) : Nat :=
+  let (_, d, k) := Vectors.dec s
+  d * 1000 / 10 ^ k
+
+def consumeBatch (q : Queues) (a : App) (c : J) (batch : List J) : Co Unit := do
+  let queue := c.getStr "queue"
+  let dflt := c.getNat "retry_delay" 0
+  match ← (invoke a "queue" (.obj [("queue", .str queue), ("messages", .arr batch)])).attempt with
+  | .ok res => do
+    for r in (res.at_ "results").items do
+      q.settle c (r.getStr "id") (if r.getStr "action" == "retry" then some (r.getNat "delaySeconds" dflt) else none)
+  | .error e => do
+    io (logError s!"[{a.name}] 佇列 {queue} 的批次處理失敗：{e.msg}")
+    for m in batch do
+      q.settle c (m.getStr "id") (some dflt)
+
+/-- The life of one consumer. -/
+partial def consume (q : Queues) (a : App) (c : J) (stop : Stop) : Co Unit := do
+  if (← io stop.isSet.get) then return ()
+  let queue := c.getStr "queue"
+  let size := Nat.max 1 (Nat.min (c.getNat "max_batch_size" 10) 100)
+  let waitMs := match c.at_ "max_batch_timeout" with
+    | .num s => secsToMs s
+    | _ => 5000
+  let now ← io nowMs
+  let r ← q.db.first "SELECT COUNT(*), MIN(visible_at) FROM messages WHERE queue = ? AND visible_at <= ?" [.text queue, .nat now] (fun st => do
+    let n ← colNat 0 st
+    let t ← colNat 1 st
+    return (n, t))
+  let (n, oldest) := r.getD (0, 0)
+  if n ≥ size || (n > 0 && now - oldest ≥ waitMs) then
+    let batch ← q.lease queue size
+    if !batch.isEmpty then consumeBatch q a c batch
+  else q.bell.waitMs 250
+  q.consume a c stop
+
+end Queues
+
+/-- Tells the app's queues about a change in a bucket, in Cloudflare's format. -/
+def notifyR2 (q : Queues) (a : App) (bucket action key : String) (obj : J) : Co Unit := do
+  match (Wrangler.r2s a.cfg).find? (fun b => Wrangler.bucketName b == bucket) with
+  | none => return ()
+  | some b => do
+    for n in (b.at_ "event_notifications").items do
+      let acts := n.getStrs "actions"
+      if (acts.isEmpty || acts.contains action) && key.startsWith (n.getStr "prefix") && key.endsWith (n.getStr "suffix") then
+        let now ← io nowMs
+        let o : J := .obj ([("key", J.str key)] ++ (if obj.isObj then [("size", obj.at_ "size"), ("eTag", obj.at_ "etag")] else []))
+        let body ← io (J.text (.obj [("account", .str "leecloud"), ("action", .str action), ("bucket", .str bucket), ("object", o),
+          ("eventTime", .str (Time.iso now))]))
+        match ← (q.send (n.getStr "queue") [.obj [("body", .str body), ("contentType", .str "json")]]).attempt with
+        | .ok _ => pure ()
+        | .error e => io (logWarn s!"R2 事件通知送不出去（佇列 {n.getStr "queue"}）：{e.msg}")

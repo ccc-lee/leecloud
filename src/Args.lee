@@ -1,0 +1,60 @@
+/-!
+Command lines: `--name value`, `--name=value`, `--flag`, `-n value` and the
+rest in order.
+-/
+
+import Fs
+
+/-- An option: its name, one letter or "", whether it takes a value, what it
+is for (shown by `--help`). -/
+structure Opt where
+  name : String
+  short : String
+  value : Bool
+  help : String
+
+structure Parsed where
+  opts : List (String × String)
+  rest : List String
+
+namespace Parsed
+def get? (p : Parsed) (k : String) : Option String := (p.opts.reverse).lookup k
+def getD (p : Parsed) (k d : String) : String := (p.get? k).getD d
+def has (p : Parsed) (k : String) : Bool := p.opts.any (fun o => o.1 == k)
+def all (p : Parsed) (k : String) : List String := p.opts.filterMap (fun o => if o.1 == k then some o.2 else none)
+def nat? (p : Parsed) (k : String) : Co (Option Nat) := do
+  match p.get? k with
+  | none => return none
+  | some v => match v.toNat? with
+    | some n => return some n
+    | none => raiseMsg s!"--{k} 要是數字：{v}"
+def nat (p : Parsed) (k : String) (d : Nat) : Co Nat := do
+  let v ← p.nat? k
+  return v.getD d
+def arg (p : Parsed) (i : Nat) (d : String) : String := p.rest.getD i d
+end Parsed
+
+partial def parseArgs (os : List Opt) (args : List String) (acc : Parsed) : Co Parsed := do
+  match args with
+  | [] => return ⟨acc.opts.reverse, acc.rest.reverse⟩
+  | "--" :: more => return ⟨acc.opts.reverse, acc.rest.reverse ++ more⟩
+  | a :: more =>
+    if a.startsWith "-" && a != "-" then
+      let (k, v) := match a.indexOf? "=" with
+        | some i => if a.startsWith "--" then (a.take i, some (a.drop (i + 1))) else (a, none)
+        | none => (a, none)
+      match os.find? (fun o => "--" ++ o.name == k || (!o.short.isEmpty && "-" ++ o.short == k)) with
+      | none => raiseMsg s!"不認得的選項 {a}（加 --help 看用法）"
+      | some o =>
+        if !o.value then parseArgs os more { acc with opts := (o.name, "true") :: acc.opts }
+        else match v, more with
+          | some v, _ => parseArgs os more { acc with opts := (o.name, v) :: acc.opts }
+          | none, v :: more => parseArgs os more { acc with opts := (o.name, v) :: acc.opts }
+          | none, [] => raiseMsg s!"{a} 後面要有值"
+    else parseArgs os more { acc with rest := a :: acc.rest }
+
+def usage (cmd about : String) (os : List Opt) : String :=
+  let line := fun (o : Opt) =>
+    let l := (if o.short.isEmpty then "    " else "-" ++ o.short ++ ", ") ++ "--" ++ o.name ++ (if o.value then " <值>" else "")
+    "  " ++ l ++ String.replicate (26 - l.length) ' ' ++ " " ++ o.help
+  about ++ "\n\n用法：leecloud " ++ cmd ++ (if os.isEmpty then "" else "\n\n選項：\n" ++ "\n".intercalate (os.map line)) ++ "\n"

@@ -1,0 +1,84 @@
+/-!
+KV: one SQLite file per app, keyed by namespace and key. Reads see every
+write at once (one machine).
+-/
+
+import Db
+
+namespace Kv
+
+def openDb (path : String) : Co Db := do
+  let d ← Db.openFile path
+  let _ ← d.script "CREATE TABLE IF NOT EXISTS kv (
+               ns TEXT NOT NULL, key TEXT NOT NULL, value BLOB NOT NULL,
+               metadata TEXT, expiration INTEGER,
+               PRIMARY KEY (ns, key)) WITHOUT ROWID;"
+  return d
+
+structure Item where
+  key : String
+  value : Buf
+  metadata : Option String
+  expiration : Option Nat
+
+def get (d : Db) (ns key : String) : Co (Option Item) := do
+  let now ← io nowSecs
+  d.first "SELECT value, metadata, expiration FROM kv WHERE ns = ? AND key = ? AND (expiration IS NULL OR expiration > ?)"
+    [.text ns, .text key, .nat now] (fun st => do
+      let v ← colBuf 0 st
+      let m ← colStr? 1 st
+      let e ← colNat? 2 st
+      return ⟨key, v, m, e⟩)
+
+def put (d : Db) (ns key : String) (value : Buf) (metadata : Option String) (expiration : Option Nat) : Co Unit := do
+  let _ ← d.run "INSERT OR REPLACE INTO kv (ns, key, value, metadata, expiration) VALUES (?, ?, ?, ?, ?)"
+    [.text ns, .text key, .blob value, P.ofOpt metadata, match expiration with
+      | some n => .nat n
+      | none => .null]
+  return ()
+
+def delete (d : Db) (ns key : String) : Co Unit := do
+  let _ ← d.run "DELETE FROM kv WHERE ns = ? AND key = ?" [.text ns, .text key]
+  return ()
+
+/-- Keys in order; the cursor is the last key of the page before. -/
+def list (d : Db) (ns pre : String) (limit : Nat) (cursor : String) : Co J := do
+  let now ← io nowSecs
+  let limit := Nat.max 1 (Nat.min limit 1000)
+  let keys ← d.rows "SELECT key, metadata, expiration FROM kv
+             WHERE ns = ?1 AND substr(key, 1, length(?2)) = ?2 AND key > ?3
+               AND (expiration IS NULL OR expiration > ?4)
+             ORDER BY key LIMIT ?5" [.text ns, .text pre, .text cursor, .nat now, .nat (limit + 1)] (fun st => do
+      let k ← colStr 0 st
+      let m ← colStr? 1 st
+      let e ← colNat? 2 st
+      let mj ← (match m with
+        | some t => J.parseD t
+        | none => pure J.null)
+      return J.obj ([("name", .str k)]
+        ++ (match e with
+          | some n => [("expiration", J.nat n)]
+          | none => [])
+        ++ (if mj.isNull then [] else [("metadata", mj)])))
+  let page := keys.take limit
+  let all := decide (keys.length ≤ limit)
+  return .obj ([("keys", J.arr page), ("list_complete", J.bool all), ("cacheStatus", .null)]
+    ++ (if all then [] else [("cursor", (page.getLastD .null).at_ "name")]))
+
+/-- Every key that has not expired (`leecloud kv export`). -/
+def exportAll (d : Db) (ns : String) : Co (List Item) := do
+  let now ← io nowSecs
+  d.rows "SELECT key, value, metadata, expiration FROM kv WHERE ns = ? AND (expiration IS NULL OR expiration > ?) ORDER BY key"
+    [.text ns, .nat now] (fun st => do
+      let k ← colStr 0 st
+      let v ← colBuf 1 st
+      let m ← colStr? 2 st
+      let e ← colNat? 3 st
+      return ⟨k, v, m, e⟩)
+
+def purgeExpired (d : Db) : Co Unit := do
+  let now ← io nowSecs
+  let _ ← d.run "DELETE FROM kv WHERE expiration IS NOT NULL AND expiration <= ?" [.nat now]
+  return ()
+
+end Kv

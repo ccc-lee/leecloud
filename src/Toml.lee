@@ -1,0 +1,288 @@
+/-!
+TOML, read into `J`: tables, arrays of tables, dotted keys, inline tables,
+the four kinds of string, numbers, booleans; dates stay text.
+-/
+
+import Json
+
+namespace Toml
+
+/-- The text as characters, with the line for messages. -/
+structure In where
+  cs : List Char
+  line : Nat
+
+instance : Inhabited In := ⟨⟨[], 1⟩⟩
+
+abbrev T (α : Type) := Except String (α × In)
+
+def bad {α : Type} (i : In) (m : String) : T α := .error s!"第 {i.line} 行：{m}"
+
+/-- Blanks on the line. -/
+partial def sp (i : In) : In :=
+  match i.cs with
+  | ' ' :: r => sp { i with cs := r }
+  | '\t' :: r => sp { i with cs := r }
+  | _ => i
+
+def dropLine : List Char → List Char
+  | [] => []
+  | '\n' :: r => '\n' :: r
+  | _ :: r => dropLine r
+
+/-- Blanks, line ends and comments. -/
+partial def ws (i : In) : In :=
+  match i.cs with
+  | ' ' :: r => ws { i with cs := r }
+  | '\t' :: r => ws { i with cs := r }
+  | '\r' :: r => ws { i with cs := r }
+  | '\n' :: r => ws ⟨r, i.line + 1⟩
+  | '#' :: r => ws { i with cs := dropLine r }
+  | _ => i
+
+def isBare (c : Char) : Bool := c.isAlphanum || c == '_' || c == '-'
+
+def hexVal (cs : List Char) : Option Nat := cs.foldl (fun a c => match a, J.hexDigit c.toNat with
+  | some n, some d => some (n * 16 + d)
+  | _, _ => none) (some 0)
+
+/-- A basic string up to its closing quote(s). -/
+partial def basic (multi : Bool) (i : In) (acc : List Char) : T String :=
+  match i.cs with
+  | [] => bad i "字串沒有結束"
+  | '"' :: r =>
+    if !multi then .ok (String.mk acc.reverse, { i with cs := r })
+    else match r with
+      | '"' :: '"' :: '"' :: r' => .ok (String.mk ('"' :: acc).reverse, { i with cs := r' })
+      | '"' :: '"' :: r' => .ok (String.mk acc.reverse, { i with cs := r' })
+      | _ => basic multi { i with cs := r } ('"' :: acc)
+  | '\\' :: c :: r =>
+    let go := fun (x : Char) => basic multi { i with cs := r } (x :: acc)
+    if c == 'n' then go '\n'
+    else if c == 't' then go '\t'
+    else if c == 'r' then go '\r'
+    else if c == 'b' then go (Char.ofNat 8)
+    else if c == 'f' then go (Char.ofNat 12)
+    else if c == '"' then go '"'
+    else if c == '\\' then go '\\'
+    else if c == 'u' || c == 'U' then
+      let n := if c == 'u' then 4 else 8
+      match hexVal (r.take n) with
+      | some v => basic multi { i with cs := r.drop n } (Char.ofNat v :: acc)
+      | none => bad i "\\u 後面要是十六進位數字"
+    else if multi && (c == '\n' || c == ' ' || c == '\r' || c == '\t') then
+      -- a line end after a backslash joins the lines
+      let j := ws { i with cs := c :: r }
+      basic multi j acc
+    else bad i "看不懂的跳脫字元"
+  | '\n' :: r => if multi then basic multi ⟨r, i.line + 1⟩ ('\n' :: acc) else bad i "字串不能換行"
+  | c :: r => basic multi { i with cs := r } (c :: acc)
+
+partial def literal (multi : Bool) (i : In) (acc : List Char) : T String :=
+  match i.cs with
+  | [] => bad i "字串沒有結束"
+  | '\'' :: r =>
+    if !multi then .ok (String.mk acc.reverse, { i with cs := r })
+    else match r with
+      | '\'' :: '\'' :: r' => .ok (String.mk acc.reverse, { i with cs := r' })
+      | _ => literal multi { i with cs := r } ('\'' :: acc)
+  | '\n' :: r => if multi then literal multi ⟨r, i.line + 1⟩ ('\n' :: acc) else bad i "字串不能換行"
+  | c :: r => literal multi { i with cs := r } (c :: acc)
+
+/-- Drops the line end right after an opening `"""`. -/
+def firstLine (i : In) : In :=
+  match i.cs with
+  | '\n' :: r => ⟨r, i.line + 1⟩
+  | '\r' :: '\n' :: r => ⟨r, i.line + 1⟩
+  | _ => i
+
+def str (i : In) : T String :=
+  match i.cs with
+  | '"' :: '"' :: '"' :: r => basic true (firstLine { i with cs := r }) []
+  | '"' :: r => basic false { i with cs := r } []
+  | '\'' :: '\'' :: '\'' :: r => literal true (firstLine { i with cs := r }) []
+  | '\'' :: r => literal false { i with cs := r } []
+  | _ => bad i "這裡要有字串"
+
+def spanBare : List Char → List Char → List Char × List Char
+  | [], acc => (acc.reverse, [])
+  | c :: r, acc => if isBare c then spanBare r (c :: acc) else (acc.reverse, c :: r)
+
+/-- A key: parts between dots. -/
+partial def key (i : In) (acc : List String) : T (List String) :=
+  let i := sp i
+  let part : T String := match i.cs with
+    | '"' :: _ => str i
+    | '\'' :: _ => str i
+    | _ => match spanBare i.cs [] with
+      | ([], _) => bad i "這裡要有名稱"
+      | (k, r) => .ok (String.mk k, { i with cs := r })
+  match part with
+  | .error e => .error e
+  | .ok (k, i) =>
+    let i := sp i
+    match i.cs with
+    | '.' :: r => key { i with cs := r } (k :: acc)
+    | _ => .ok ((k :: acc).reverse, i)
+
+def spanValue : List Char → List Char → List Char × List Char
+  | [], acc => (acc.reverse, [])
+  | c :: r, acc =>
+    if c == ',' || c == ']' || c == '}' || c == '\n' || c == '#' || c == '\r' then (acc.reverse, c :: r)
+    else spanValue r (c :: acc)
+
+/-- A bare value: a number, a boolean or a date. -/
+def scalar (i : In) : T J :=
+  let (w, r) := spanValue i.cs []
+  let t := (String.mk w).trim
+  let i' : In := { i with cs := r }
+  if t == "true" then .ok (.bool true, i')
+  else if t == "false" then .ok (.bool false, i')
+  else if t.isEmpty then bad i "少了值"
+  else
+    let n := t.replace "_" ""
+    let n := if n.startsWith "+" then n.drop 1 else n
+    let body := if n.startsWith "-" then n.drop 1 else n
+    if n.startsWith "0x" then
+      match hexVal (n.drop 2).data with
+      | some v => .ok (J.nat v, i')
+      | none => bad i s!"看不懂的數字 {t}"
+    else if !body.isEmpty && (body.front).isDigit && body.all (fun c => c.isDigit || c == '.' || c == 'e' || c == 'E' || c == '+' || c == '-') && !((body.drop 4).startsWith "-") then
+      .ok (.num n, i')
+    else if !body.isEmpty && (body.front).isDigit then .ok (.str t, i')
+    else bad i s!"看不懂的值 {t}"
+
+/-- Puts `v` at a path of tables. -/
+partial def put (root : J) (path : List String) (v : J) : Except String J :=
+  match path with
+  | [] => .ok v
+  | [k] => if root.has k then .error s!"{k} 重複了" else .ok (root.set k v)
+  | k :: ks =>
+    let sub := root.at_ k
+    match sub with
+    | .null => match put (.obj []) ks v with
+      | .ok s => .ok (root.set k s)
+      | .error e => .error e
+    | .obj _ => match put sub ks v with
+      | .ok s => .ok (root.set k s)
+      | .error e => .error e
+    | _ => .error s!"{k} 不是表格"
+
+mutual
+  partial def value (i : In) : T J :=
+    let i := sp i
+    match i.cs with
+    | '"' :: _ => match str i with
+      | .ok (s, i) => .ok (.str s, i)
+      | .error e => .error e
+    | '\'' :: _ => match str i with
+      | .ok (s, i) => .ok (.str s, i)
+      | .error e => .error e
+    | '[' :: r => array (ws { i with cs := r }) []
+    | '{' :: r => inline (ws { i with cs := r }) (.obj [])
+    | _ => scalar i
+
+  partial def array (i : In) (acc : List J) : T J :=
+    match i.cs with
+    | ']' :: r => .ok (.arr acc.reverse, { i with cs := r })
+    | _ => match value i with
+      | .error e => .error e
+      | .ok (v, i) =>
+        let i := ws i
+        match i.cs with
+        | ',' :: r => array (ws { i with cs := r }) (v :: acc)
+        | ']' :: r => .ok (.arr (v :: acc).reverse, { i with cs := r })
+        | _ => bad i "陣列裡少了逗號或 ]"
+
+  partial def inline (i : In) (acc : J) : T J :=
+    match i.cs with
+    | '}' :: r => .ok (acc, { i with cs := r })
+    | _ => match key i [] with
+      | .error e => .error e
+      | .ok (k, i) => match i.cs with
+        | '=' :: r => match value { i with cs := r } with
+          | .error e => .error e
+          | .ok (v, i) => match put acc k v with
+            | .error e => bad i e
+            | .ok acc =>
+              let i := ws i
+              match i.cs with
+              | ',' :: r => inline (ws { i with cs := r }) acc
+              | '}' :: r => .ok (acc, { i with cs := r })
+              | _ => bad i "表格裡少了逗號或 }"
+        | _ => bad i "名稱後面少了 ="
+end
+
+/-- Changes the table at `path` (the last element of an array of tables). -/
+partial def within (root : J) (path : List String) (f : J → Except String J) : Except String J :=
+  match path with
+  | [] => f root
+  | k :: ks =>
+    let sub := root.at_ k
+    match sub with
+    | .null => match within (.obj []) ks f with
+      | .ok s => .ok (root.set k s)
+      | .error e => .error e
+    | .arr xs => match within (xs.getLastD (.obj [])) ks f with
+      | .ok s => .ok (root.set k (.arr (xs.dropLast ++ [s])))
+      | .error e => .error e
+    | .obj _ => match within sub ks f with
+      | .ok s => .ok (root.set k s)
+      | .error e => .error e
+    | _ => .error s!"{k} 不是表格"
+
+def lineEnd (i : In) : Except String In :=
+  let i := sp i
+  match i.cs with
+  | [] => .ok i
+  | '\n' :: _ => .ok (ws i)
+  | '\r' :: _ => .ok (ws i)
+  | '#' :: _ => .ok (ws i)
+  | _ => .error s!"第 {i.line} 行：後面多了東西"
+
+/-- `[a.b]` makes sure of a table, `[[a.b]]` adds one to an array. -/
+def openTable (root : J) (path : List String) : Except String J :=
+  within root path (fun t => .ok (if t.isNull then .obj [] else t))
+
+def pushTable (root : J) (path : List String) : Except String J :=
+  within root path.dropLast (fun t =>
+    let k := path.getLastD ""
+    match t.at_ k with
+    | .null => .ok (t.set k (.arr [.obj []]))
+    | .arr xs => .ok (t.set k (.arr (xs ++ [.obj []])))
+    | _ => .error s!"{k} 不是表格的陣列")
+
+partial def lines (i : In) (root : J) (cur : List String) : Except String J :=
+  let i := ws i
+  match i.cs with
+  | [] => .ok root
+  | '[' :: '[' :: r => match key { i with cs := r } [] with
+    | .error e => .error e
+    | .ok (k, j) => match j.cs with
+      | ']' :: ']' :: r => match lineEnd { j with cs := r }, pushTable root k with
+        | .ok i, .ok root => lines i root k
+        | .error e, _ => .error e
+        | _, .error e => .error s!"第 {j.line} 行：{e}"
+      | _ => .error s!"第 {j.line} 行：少了 ]]"
+  | '[' :: r => match key { i with cs := r } [] with
+    | .error e => .error e
+    | .ok (k, j) => match j.cs with
+      | ']' :: r => match lineEnd { j with cs := r }, openTable root k with
+        | .ok i, .ok root => lines i root k
+        | .error e, _ => .error e
+        | _, .error e => .error s!"第 {j.line} 行：{e}"
+      | _ => .error s!"第 {j.line} 行：少了 ]"
+  | _ => match key i [] with
+    | .error e => .error e
+    | .ok (k, j) => match j.cs with
+      | '=' :: r => match value { j with cs := r } with
+        | .error e => .error e
+        | .ok (v, j) => match lineEnd j, within root cur (fun t => put t k v) with
+          | .ok i, .ok root => lines i root cur
+          | .error e, _ => .error e
+          | _, .error e => .error s!"第 {j.line} 行：{e}"
+      | _ => .error s!"第 {j.line} 行：名稱後面少了 ="
+
+def parse (s : String) : Except String J := lines ⟨s.data, 1⟩ (.obj []) []
+
+end Toml

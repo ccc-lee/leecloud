@@ -1,0 +1,185 @@
+/-!
+Static assets: a path that names a file is answered here, without a Worker.
+Small files stay in memory (until their time or size changes); `ETag` and 304.
+-/
+
+import Std.HashMap
+import Http
+import Fs
+
+structure Kept where
+  mtime : Nat
+  size : Nat
+  body : Buf
+  etag : String
+
+instance : Inhabited Kept := ⟨⟨0, 0, ⟨0⟩, ""⟩⟩
+
+inductive NotFound where
+  | none
+  | spa
+  | page404
+
+structure Assets where
+  dir : String
+  /-- `run_worker_first: true`. -/
+  allFirst : Bool
+  first : List String
+  notFirst : List String
+  missing : NotFound
+  kept : IO.Ref (HashMap String Kept)
+
+/-- `*` matches anything, `/` included. -/
+partial def globL : List Char → List Char → Bool
+  | [], s => s.isEmpty
+  | '*' :: p, s => globL p s || (match s with
+    | [] => false
+    | _ :: r => globL ('*' :: p) r)
+  | c :: p, s => match s with
+    | [] => false
+    | d :: r => c == d && globL p r
+
+def glob (p s : String) : Bool :=
+  -- the common `/api/*` without going through the characters
+  if p.endsWith "*" && !((p.dropRight 1).contains '*') then s.startsWith (p.dropRight 1)
+  else globL p.data s.data
+
+def mimeTable : List (String × String) := [
+  ("html", "text/html"), ("htm", "text/html"), ("css", "text/css"), ("js", "text/javascript"), ("mjs", "text/javascript"),
+  ("json", "application/json"), ("map", "application/json"), ("txt", "text/plain"), ("md", "text/markdown"),
+  ("csv", "text/csv"), ("xml", "text/xml"), ("ts", "text/vnd.trolltech.linguist"), ("yaml", "text/x-yaml"), ("yml", "text/x-yaml"),
+  ("svg", "image/svg+xml"), ("png", "image/png"), ("jpg", "image/jpeg"), ("jpeg", "image/jpeg"), ("gif", "image/gif"),
+  ("webp", "image/webp"), ("avif", "image/avif"), ("ico", "image/x-icon"), ("bmp", "image/bmp"), ("tif", "image/tiff"),
+  ("wasm", "application/wasm"), ("pdf", "application/pdf"), ("zip", "application/zip"), ("gz", "application/gzip"),
+  ("tar", "application/x-tar"), ("woff", "font/woff"), ("woff2", "font/woff2"), ("ttf", "font/ttf"), ("otf", "font/otf"),
+  ("mp3", "audio/mpeg"), ("wav", "audio/wav"), ("ogg", "audio/ogg"), ("oga", "audio/ogg"), ("m4a", "audio/m4a"), ("flac", "audio/flac"),
+  ("mid", "audio/midi"), ("midi", "audio/midi"), ("mp4", "video/mp4"), ("webm", "video/webm"), ("ogv", "video/ogg"), ("mov", "video/quicktime"),
+  ("webmanifest", "application/manifest+json"), ("rss", "application/rss+xml"), ("atom", "application/atom+xml"),
+  ("jsonld", "application/ld+json"), ("rtf", "application/rtf"), ("doc", "application/msword"),
+  ("docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+  ("xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+  ("pptx", "application/vnd.openxmlformats-officedocument.presentationml.presentation"), ("epub", "application/epub+zip")]
+
+def mimeOf (file : String) : String :=
+  let e := Path'.ext file
+  match mimeTable.find? (fun p => p.1 == e) with
+  | none => "application/octet-stream"
+  | some (_, t) =>
+    if t.startsWith "text/" || t == "application/json" then t ++ "; charset=utf-8" else t
+
+namespace Assets
+
+def new (appDir : String) (cfg : J) : IO Assets := do
+  let kept ← IO.mkRef HashMap.empty
+  let rules := cfg.getStrs "run_worker_first"
+  let d := (cfg.getStr? "directory").getD "public"
+  let d := if d.startsWith "./" then d.drop 2 else d
+  return ⟨Path'.join appDir d, cfg.getBool "run_worker_first" false,
+    rules.filter (fun r => !(r.startsWith "!")),
+    rules.filterMap (fun r => if r.startsWith "!" then some (r.drop 1) else none),
+    (match cfg.getStr "not_found_handling" with
+      | "single-page-application" => NotFound.spa
+      | "404-page" => NotFound.page404
+      | _ => NotFound.none), kept⟩
+
+/-- Whether the Worker sees this path before the files (`run_worker_first`). -/
+def workerFirst (a : Assets) (path : String) : Bool :=
+  a.allFirst || (a.first.any (fun p => glob p path) && !(a.notFirst.any (fun p => glob p path)))
+
+/-- The file of a path: `/a` is `a`, `a.html` or `a/index.html`; `/a/` is `a/index.html`. -/
+def resolve (a : Assets) (path : String) : IO (Option String) := do
+  let dec ← C.pctDec path (u 0)
+  let rel := dec.dropWhile (fun c => c == '/')
+  if (rel.splitOn "/").any (fun s => s == ".." || s == ".") then return none
+  let base := if rel.isEmpty then a.dir else a.dir ++ "/" ++ rel
+  if rel.isEmpty || rel.endsWith "/" then
+    let p := if base.endsWith "/" then base ++ "index.html" else base ++ "/index.html"
+    return if (← Fs.isFile p) then some p else none
+  let k ← Fs.kind base
+  if k == 1 then return some base
+  if (← Fs.isFile (base ++ ".html")) then return some (base ++ ".html")
+  if k != 2 then return none
+  return if (← Fs.isFile (base ++ "/index.html")) then some (base ++ "/index.html") else none
+
+partial def page404Up (dir rel : String) : IO (Option String) := do
+  let p := if rel.isEmpty then dir ++ "/404.html" else dir ++ "/" ++ rel ++ "/404.html"
+  if (← Fs.isFile p) then return some p
+  if rel.isEmpty then return none
+  page404Up dir (match rel.lastIndexOf? "/" with
+    | some i => rel.take i
+    | none => "")
+
+/-- What answers a path without a file: the app page of an SPA (for a
+navigation) or the nearest `404.html`; with its status. -/
+def fallback (a : Assets) (path : String) (hs : Headers) : IO (Option (String × Nat)) := do
+  match a.missing with
+  | .none => return none
+  | .spa => do
+    let nav := Headers.getD hs "sec-fetch-mode" "" == "navigate" || ("text/html").isInfixOf (Headers.getD hs "accept" "")
+    let p := a.dir ++ "/index.html"
+    if !nav then return none
+    return if (← Fs.isFile p) then some (p, 200) else none
+  | .page404 => do
+    let rel := (path.dropWhile (fun c => c == '/'))
+    let rel := if (rel.splitOn "/").contains ".." then "" else rel
+    match ← page404Up a.dir (if rel.endsWith "/" then rel.dropRight 1 else rel) with
+    | some p => return some (p, 404)
+    | none => return none
+
+def freeKept : Option Kept → IO Unit
+  | some o => o.body.free
+  | none => pure ()
+
+/-- The file's bytes from memory, read (again) when it changed. -/
+def load (a : Assets) (file : String) (mtime size : Nat) : IO (Option Kept) := do
+  let m ← a.kept.get
+  let old := m.get? file
+  let same := match old with
+    | some k => k.mtime == mtime && k.size == size
+    | none => false
+  if same then return old
+  let b ← Buf.new
+  let ok ← C.readFile file (u b.h)
+  if ok.val == 0 then
+    b.free
+    return none
+  let h ← C.hashNew (u 256)
+  C.hashBuf h (u b.h) (u 0) (u nowhere)
+  let hex ← C.hashHex h
+  let k : Kept := ⟨mtime, size, b, "\"" ++ hex.take 32 ++ "\""⟩
+  freeKept old
+  a.kept.update (fun m => m.insert file k)
+  return some k
+
+def fileResp (a : Assets) (file : String) (status : Nat) (head : Bool) (hs : Headers) : IO (Option Resp) := do
+  let k ← C.stat file
+  if k.val != 1 then return none
+  let size ← C.statSize
+  let mtime ← C.statMtime
+  let small := decide (size.val ≤ 2097152)
+  let kept ← (if small then a.load file mtime.val size.val else pure none)
+  if small && kept.isNone then return none
+  let etag := match kept with
+    | some k => k.etag
+    | none => s!"\"{String.mk (Nat.toDigits 16 (mtime.val / 1000000))}-{String.mk (Nat.toDigits 16 size.val)}\""
+  let base : Headers := [("content-type", mimeOf file), ("etag", etag), ("cache-control", "public, max-age=0, must-revalidate")]
+  if status == 200 && Headers.getD hs "if-none-match" "" == etag then return some ⟨304, base, .none, none, true⟩
+  if head then return some ⟨status, base ++ [("content-length", toString size.val)], .none, none, true⟩
+  match kept with
+  | some k => return some ⟨status, base, .shared k.body, none, true⟩
+  | none => do
+    let fd ← C.openFd file (u 0) (u 0)
+    if fd.val == 0 then return none
+    let s ← fileSource (fd.val - 1) 0 size.val
+    return some ⟨status, base, .stream s (io (C.fdClose (u (fd.val - 1)))), none, true⟩
+
+/-- The whole handling, with what answers a missing path. -/
+def serve (a : Assets) (method path : String) (hs : Headers) : IO (Option Resp) := do
+  if method != "GET" && method != "HEAD" then return none
+  match ← a.resolve path with
+  | some f => a.fileResp f 200 (method == "HEAD") hs
+  | none => match ← a.fallback path hs with
+    | some (f, st) => a.fileResp f st (method == "HEAD") hs
+    | none => return none
+
+end Assets

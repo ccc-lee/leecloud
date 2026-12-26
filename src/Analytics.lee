@@ -1,0 +1,95 @@
+/-!
+Analytics Engine: data points of every app in one SQLite file, kept 92 days.
+A query is SQL; each dataset is a view.
+-/
+
+import Db
+import Time
+
+structure Analytics where
+  path : String
+  db : Db
+
+namespace Analytics
+
+def numbered (pre suf : String) : List String := (List.range 20).map (fun i => s!"{pre}{i + 1}{suf}")
+
+def columns : String := ", ".intercalate (["timestamp", "index1"] ++ numbered "blob" "" ++ numbered "double" "" ++ ["_sample_interval"])
+
+def openAt (path : String) : Co Analytics := do
+  let d ← Db.openFile path
+  let cols := ", ".intercalate (numbered "blob" " TEXT" ++ numbered "double" " REAL")
+  let _ ← d.script s!"CREATE TABLE IF NOT EXISTS events (
+               dataset TEXT NOT NULL, timestamp TEXT NOT NULL, index1 TEXT, {cols},
+               _sample_interval INTEGER NOT NULL DEFAULT 1);
+             CREATE INDEX IF NOT EXISTS idx_events ON events(dataset, timestamp);"
+  return ⟨path, d⟩
+
+def nth (j : J) (i : Nat) : J := j.items.getD i .null
+
+/-- Points: `{blobs, doubles, index, timestamp}`; how many. -/
+def write (a : Analytics) (dataset : String) (points : List J) : Co Nat := do
+  let now ← io nowMs
+  let sql := s!"INSERT INTO events (dataset, {columns}) VALUES ({", ".intercalate (List.replicate 43 "?")}, 1)"
+  a.db.tx (do
+    for p in points do
+      let ms := p.getNat "timestamp" now
+      let ts := s!"{Time.date ms} {Time.clock ms}.{Time.pad 3 (ms % 1000)}"
+      let blobs := (List.range 20).map (fun i => P.ofOpt (nth (p.at_ "blobs") i).str?)
+      let nums := (List.range 20).map (fun i => match nth (p.at_ "doubles") i with
+        | .num t => P.num t
+        | _ => P.null)
+      let _ ← a.db.run sql ([.text dataset, .text ts, P.ofOpt (p.getStr? "index")] ++ blobs ++ nums)
+    pure ())
+  return points.length
+
+partial def rowFields (st : UInt64) (i n : Nat) (b : Buf) : IO (List (String × J)) := do
+  if i ≥ n then return []
+  let k ← C.stName st (u i)
+  let t ← C.stType st (u i)
+  b.clear
+  let v ← (if t.val == 4 then (do
+      C.stBytes st (u i) (u b.h)
+      let h ← C.bufHex (u b.h)
+      return J.str h)
+    else (do
+      C.stJson st (u i) (u b.h)
+      J.parseBufD b) : IO J)
+  let rest ← rowFields st (i + 1) n b
+  return (k, v) :: rest
+
+/-- A read-only query: `{meta, data, rows}`. -/
+def query (a : Analytics) (sql : String) : Co J := do
+  -- a connection of its own, locked to reading once the views are there
+  let d ← Db.openFile a.path
+  let r ← (do
+    let ds ← d.rows "SELECT DISTINCT dataset FROM events" [] (colStr 0)
+    for n in ds do
+      let _ ← d.script s!"CREATE TEMP VIEW IF NOT EXISTS \"{n.replace "\"" "\"\""}\" AS SELECT {columns} FROM main.events WHERE dataset = '{n.replace "'" "''"}';"
+    let _ ← d.script "PRAGMA query_only = ON;"
+    let st ← io (C.dbStmt (u d.h) sql)
+    if st.val == 0 then
+      let m ← io C.err
+      bailMsg m
+    let ro ← io (C.stReadonly st)
+    let n ← io (C.stCols st)
+    let names ← io (do
+      let mut out : List String := []
+      for i in List.range n.val do
+        let s ← C.stName st (u i)
+        out := out ++ [s]
+      return out)
+    io (C.stDone (u d.h) st)
+    if ro.val == 0 then bailMsg "只能查詢（SELECT）"
+    let rows ← d.rows s!"SELECT * FROM ({sql.trim.dropRightWhile' ';'}) LIMIT 10000" [] (fun st => withBuf (fun b => do
+      let fs ← rowFields st 0 n.val b
+      return J.obj fs))
+    return .obj [("meta", .arr (names.map (fun n => .obj [("name", .str n)]))), ("data", .arr rows), ("rows", J.nat rows.length)] : Co J).attempt
+  io d.close
+  ofRes r
+
+def purgeOld (a : Analytics) : Co Unit := do
+  let _ ← a.db.run "DELETE FROM events WHERE timestamp < datetime('now', '-92 days')" []
+  return ()
+
+end Analytics

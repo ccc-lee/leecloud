@@ -1,0 +1,159 @@
+/-!
+Vectorize: vectors as float32 blobs in SQLite; a query scores every vector of
+the index (`vec_score`, in C) and keeps the best.
+-/
+
+import Db
+
+namespace Vectors
+
+def openDb (path : String) : Co Db := do
+  let d ← Db.openFile path
+  let _ ← d.script "CREATE TABLE IF NOT EXISTS vectors (
+               idx TEXT NOT NULL, id TEXT NOT NULL, namespace TEXT, vals BLOB NOT NULL, metadata TEXT NOT NULL,
+               PRIMARY KEY (idx, id)) WITHOUT ROWID;"
+  return d
+
+/-- A decimal as sign, digits without the point and their scale. -/
+def dec (s : String) : Bool × Nat × Nat :=
+  let neg := s.startsWith "-"
+  let t := if neg then s.drop 1 else s
+  let whole := t.takeWhile Char.isDigit
+  let frac := if (t.drop whole.length).startsWith "." then ((t.drop (whole.length + 1)).takeWhile Char.isDigit) else ""
+  let frac := String.mk (frac.data.reverse.dropWhile (fun c => c == '0')).reverse
+  (neg, ((whole ++ frac).toNat?).getD 0, frac.length)
+
+partial def same (a b : J) : Bool :=
+  match a, b with
+  | .null, .null => true
+  | .bool x, .bool y => x == y
+  | .num x, .num y => x == y || dec x == dec y
+  | .str x, .str y => x == y
+  | .arr xs, .arr ys => xs.length == ys.length && (xs.zip ys).all (fun p => same p.1 p.2)
+  | .obj xs, .obj ys => xs.length == ys.length && xs.all (fun p => b.has p.1 && same p.2 (b.at_ p.1))
+  | _, _ => false
+
+/-- `x < y` for JSON numbers without an exponent. -/
+def less (x y : String) : Bool :=
+  let (nx, dx, sx) := dec x
+  let (ny, dy, sy) := dec y
+  let a := dx * 10 ^ sy
+  let b := dy * 10 ^ sx
+  if nx && !ny then decide (a + b > 0)
+  else if !nx && ny then false
+  else if nx then decide (a > b)
+  else decide (a < b)
+
+/-- One condition on a value: a plain value, or `{$eq, $ne, $in, $nin, $lt, $lte, $gt, $gte}`. -/
+def fits (v cond : J) : Bool :=
+  match cond with
+  | .obj ops => ops.all (fun (o, x) =>
+    let cmp := fun (f : String → String → Bool) => match v, x with
+      | .num a, .num b => f a b
+      | _, _ => false
+    match o with
+    | "$eq" => same v x
+    | "$ne" => !(same v x)
+    | "$in" => x.items.any (same v)
+    | "$nin" => !(x.items.any (same v))
+    | "$lt" => cmp less
+    | "$lte" => cmp (fun a b => !(less b a))
+    | "$gt" => cmp (fun a b => less b a)
+    | "$gte" => cmp (fun a b => !(less a b))
+    | _ => true)
+  | _ => same v cond
+
+def matchAll (meta_ filter : J) : Bool := filter.fields.all (fun p => fits (meta_.at_ p.1) p.2)
+
+structure Hit where
+  id : String
+  ns : Option String
+  meta_ : J
+  score : J
+  vals : J
+
+def Hit.json (h : Hit) (score values metadata : Bool) : J :=
+  .obj ([("id", J.str h.id)] ++ (if score then [("score", h.score)] else []) ++ (if values then [("values", h.vals)] else [])
+    ++ (if metadata then [("metadata", h.meta_)] else [])
+    ++ (match h.ns with
+      | some n => [("namespace", J.str n)]
+      | none => []))
+
+def readHit (st : UInt64) : IO Hit := do
+  let id ← colStr 0 st
+  let ns ← colStr? 1 st
+  let m ← colStr 2 st
+  let mj ← J.parseD m
+  let v ← colStr 3 st
+  let vj ← J.parseD v
+  let s ← withBuf (fun b => do
+    C.stJson st (u 4) (u b.h)
+    b.text)
+  return ⟨id, ns, if mj.isObj then mj else .obj [], .num s, vj⟩
+
+def mutation : Co (String × J) := do
+  let x ← io (randomHex 8)
+  return ("mutationId", J.str x)
+
+def write (d : Db) (index : String) (q : J) (how : String) : Co J := do
+  let vs := (q.at_ "vectors").items
+  d.tx (do
+    for v in vs do
+      let vals ← io (v.at_ "values").text
+      let m ← io (if (v.at_ "metadata").isObj then (v.at_ "metadata").text else pure "{}")
+      let _ ← d.run (how ++ " vectors VALUES (?, ?, ?, vec_pack(?), ?)")
+        [.text index, .text (v.getStr "id"), P.ofOpt (v.getStr? "namespace"), .text vals, .text m]
+    pure ())
+  let m ← mutation
+  return .obj [("ids", .arr (vs.map (fun v => .str (v.getStr "id")))), ("count", J.nat vs.length), m]
+
+def search (d : Db) (index metric : String) (q : J) : Co J := do
+  let o := q.at_ "options"
+  let k := Nat.max 1 (Nat.min (o.getNat "topK" 5) 100)
+  let filter := o.at_ "filter"
+  let plain := filter.fields.isEmpty
+  let ns := o.getStr? "namespace"
+  let vals ← io (q.at_ "vector").text
+  let order := if metric == "euclidean" then "ASC" else "DESC"
+  let sql := "SELECT id, namespace, metadata, vec_json(vals), s FROM (
+      SELECT id, namespace, metadata, vals, vec_score(vals, vec_pack(?2), ?3) AS s FROM vectors
+      WHERE idx = ?1 AND (?4 IS NULL OR namespace = ?4)) WHERE s IS NOT NULL ORDER BY s " ++ order
+    ++ (if plain then s!" LIMIT {k}" else "")
+  let hits ← d.rows sql [.text index, .text vals, .text metric, P.ofOpt ns] readHit
+  let best := if plain then hits else (hits.filter (fun h => matchAll h.meta_ filter)).take k
+  let rm := match o.at_ "returnMetadata" with
+    | .str s => s != "none"
+    | .bool b => b
+    | _ => false
+  return .obj [("count", J.nat best.length), ("matches", .arr (best.map (fun h => h.json true (o.getBool "returnValues" false) rm)))]
+
+def op (d : Db) (index metric name : String) (q : J) : Co J := do
+  match name with
+  | "insert" => write d index q "INSERT OR IGNORE INTO"
+  | "upsert" => write d index q "INSERT OR REPLACE INTO"
+  | "deleteByIds" => do
+    let mut n := 0
+    for id in q.getStrs "ids" do
+      let c ← d.run "DELETE FROM vectors WHERE idx = ? AND id = ?" [.text index, .text id]
+      n := n + c
+    let m ← mutation
+    return .obj [("count", J.nat n), ("ids", q.at_ "ids"), m]
+  | "getByIds" => do
+    let mut out : List J := []
+    for id in q.getStrs "ids" do
+      match ← d.first "SELECT id, namespace, metadata, vec_json(vals), 0 FROM vectors WHERE idx = ? AND id = ?" [.text index, .text id] readHit with
+      | some h => out := h.json false true true :: out
+      | none => pure ()
+    return .arr out.reverse
+  | "describe" => do
+    let r ← d.first "SELECT COUNT(*), COALESCE(MAX(length(vals)), 0) FROM vectors WHERE idx = ?" [.text index] (fun st => do
+      let n ← colNat 0 st
+      let l ← colNat 1 st
+      return (n, l / 4))
+    let (n, dims) := r.getD (0, 0)
+    return .obj [("vectorCount", J.nat n), ("dimensions", J.nat dims),
+      ("config", .obj [("metric", .str metric), ("dimensions", J.nat dims)])]
+  | "query" => search d index metric q
+  | o => raiseMsg s!"不支援的 Vectorize 操作 {o}"
+
+end Vectors

@@ -1,0 +1,358 @@
+/-!
+One application: its settings, the stores behind its bindings and its Worker
+processes. A `Slot` is a name; the `App` in it is the version that runs.
+-/
+
+import Config
+import Pool
+import Cache
+import Assets
+import Proxy
+import D1
+import Kv
+import R2
+import Durable
+import Vectors
+
+/-- What an app in a cage may touch (`[isolation]`). -/
+structure Cage where
+  app : String
+  ro : List String
+  rw : List String
+  egress : Bool
+  allowConnect : List (String × Nat)
+  memoryMb : Option Nat
+
+/-- What every app is made with. -/
+structure Ctx where
+  stateRoot : String
+  node : String
+  /-- Node's permission model covers the network (25 and later). -/
+  nodeNet : Bool
+  hostJs : String
+  /-- Holds `bindings.sock` and a folder of sockets per pool. -/
+  sockDir : String
+  dev : Bool
+  /-- Variables for the apps named in a `grant`. -/
+  granted : List (String × List (String × String))
+  idleTimeout : Option Nat
+  trusted : Trusted
+  trust : Trust
+  /-- Makes a cage: how to change the command, and what runs beside it. -/
+  sandbox : Option (Cage → (String → Cmd → Co Cmd) × Option (String → Stop → Co Unit))
+
+/-- What stays when the version changes: old and new Workers run side by
+side for a moment, so the token is the same, and numbers and logs go on. -/
+structure Shared where
+  cache : Caches
+  workflows : Db
+  wake : Bell
+  token : String
+  metrics : Metrics
+  logs : Logs
+
+structure App where
+  name : String
+  dir : String
+  cfg : J
+  assets : Option Assets
+  pool : Option Pool
+  /-- By binding. -/
+  d1 : List (String × Db)
+  kv : Db
+  r2 : IO.Ref (Option R2)
+  durable : Db
+  vectors : Db
+  /-- (binding, key) → window and count. -/
+  rates : IO.Ref (HashMap String (Nat × Nat))
+  state : String
+  dev : Bool
+  emailAllowed : Bool
+  aiAllowed : Bool
+  shared : Shared
+  trusted : Trusted
+  trust : Trust
+
+structure Slot where
+  name : String
+  entry : AppEntry
+  shared : Shared
+  current : IO.Ref App
+  /-- Ends the background work of the current version. -/
+  background : IO.Ref Stop
+  /-- Set when the app is deleted. -/
+  stopped : Stop
+
+/-- The name: leecloud.toml's, else wrangler's, else the folder's. -/
+def appName (e : AppEntry) : Co String := do
+  match e.name with
+  | some n => return n
+  | none => do
+    match ← io (Fs.real? e.path) with
+    | none => raiseMsg s!"找不到應用資料夾 {e.path}"
+    | some d => do
+      let w ← Wrangler.load d e.env
+      return ((Wrangler.name? w).getD (Path'.name d))
+
+/-- An installed app's queues are its own: `<app>:<queue>`, machine-wide. -/
+def ownQueues (w : J) (app : String) : J :=
+  let own := fun (k : String) (j : J) => match j.getStr? k with
+    | some q => j.set k (.str (app ++ ":" ++ q))
+    | none => j
+  let mapAt := fun (k : String) (f : J → J) (j : J) => if (j.at_ k).isNull then j else j.set k (.arr ((j.at_ k).items.map f))
+  let q := w.at_ "queues"
+  let q := mapAt "producers" (own "queue") q
+  let q := mapAt "consumers" (fun c => own "dead_letter_queue" (own "queue" c)) q
+  let w := if (w.at_ "queues").isNull then w else w.set "queues" q
+  mapAt "r2_buckets" (mapAt "event_notifications" (own "queue")) w
+
+/-- The rights of an installed app; none without the file. -/
+def loadGrants (stateRoot app : String) : IO J := do
+  match ← Fs.read? s!"{stateRoot}/{app}/grants.json" with
+  | some t => J.parseD t
+  | none => pure (.obj [])
+
+/-- Secrets set with `leecloud secret put`. -/
+def loadSecrets (stateRoot app : String) : IO (List (String × String)) := do
+  match ← Fs.read? s!"{stateRoot}/{app}/secrets.json" with
+  | some t => do
+    let j ← J.parseD t
+    return j.fields.map (fun p => (p.1, (p.2.str?).getD ""))
+  | none => pure []
+
+/-- `a` with the values of `b` over it. -/
+def overlay (a : J) (b : List (String × String)) : J := b.foldl (fun (acc : J) p => acc.set p.1 (.str p.2)) a
+
+def migrateAll (dir name : String) (w : J) (d1 : List (String × Db)) : Co Unit := do
+  for db in Wrangler.d1s w do
+    let mdir := D1.migrationsDir dir db
+    match d1.lookup (db.getStr "binding") with
+    | none => pure ()
+    | some d => do
+      if (← io (Fs.isDir mdir)) then
+        let ms ← D1.migrate d mdir
+        for m in ms do
+          io (logInfo s!"[{name}] {db.getStr "binding"} 套用 migration {m}")
+
+def initD1 (dir name : String) (e : AppEntry) (d1 : List (String × Db)) : Co Unit := do
+  for (b, file) in e.d1Init do
+    match d1.lookup b with
+    | none => bailMsg s!"{name}：d1_init 指定的 {b} 不是 D1 綁定"
+    | some d => do
+      let p := Path'.join dir file
+      let sql ← Fs.read p
+      let _ ← (d.script sql).context s!"{name}：執行 {p} 失敗"
+      io (logInfo s!"[{name}] {b} 已執行 {p}")
+
+/-- All variables of the Worker, later sources over earlier ones. -/
+def allVars (e : AppEntry) (ctx : Ctx) (dir name : String) (w : J) : Co J := do
+  let secretsDir ← io (do
+    let r ← Fs.real? e.path
+    return r.getD dir)
+  let dev ← io (loadDevVars secretsDir e.env)
+  let vars := overlay (R2.asObj (w.at_ "vars")) dev
+  let vars ← (match e.envFile with
+    | some f => do
+      let t ← Fs.read f
+      return overlay vars (parseEnv t)
+    | none => pure vars : Co J)
+  let secrets ← io (loadSecrets ctx.stateRoot name)
+  return overlay (overlay vars secrets) ((ctx.granted.lookup name).getD [])
+
+def hyperdrives (w vars : J) : IO J := do
+  let mut out : List J := []
+  for h in Wrangler.list w "hyperdrive" do
+    let b := h.getStr "binding"
+    let var := "CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_" ++ b
+    let env ← Fs.env? var
+    let conn := match vars.getStr? var with
+      | some s => some s
+      | none => match env with
+        | some s => some s
+        | none => h.getStr? "localConnectionString"
+    out := out ++ [.obj [("binding", .str b), ("connectionString", J.opt conn)]]
+  return .arr out
+
+/-- What the runtime needs to know, as it gets it in `LEECLOUD_SPEC`. -/
+def workerSpec (e : AppEntry) (ctx : Ctx) (dir name state token : String) (w vars hyper : J) (network caged egress : Bool) : IO J := do
+  let bs := fun (k : String) => J.strs ((Wrangler.list w k).map (fun x => x.getStr "binding"))
+  let ns := fun (k : String) => J.strs ((Wrangler.list w k).map (fun x => x.getStr "name"))
+  let enc ← C.pctEnc name ""
+  return .obj [("app", .str name), ("main", J.opt ((Wrangler.main? w).map (Path'.join dir))),
+    ("bindingsSocket", .str (ctx.sockDir ++ "/bindings.sock")), ("bindingsPath", .str ("/b/" ++ enc)), ("token", .str token),
+    ("vars", vars), ("d1", bs "d1_databases"), ("kv", bs "kv_namespaces"), ("r2", bs "r2_buckets"),
+    ("queues", .arr ((Wrangler.producers w).map (fun p => .obj [("binding", p.at_ "binding"), ("queue", p.at_ "queue")]))),
+    ("durableObjects", .arr ((Wrangler.durables w).map (fun d => .obj [("binding", d.at_ "name"), ("className", d.at_ "class_name")]))),
+    ("vectorize", bs "vectorize"), ("images", (w.at_ "images").at_ "binding"), ("sendEmail", ns "send_email"),
+    ("ratelimits", ns "ratelimits"), ("services", bs "services"), ("installed", .bool e.installed), ("network", .bool network),
+    ("workflows", .arr ((Wrangler.list w "workflows").map (fun x => .obj [("binding", x.at_ "binding"), ("name", x.at_ "name")]))),
+    ("hyperdrive", hyper),
+    ("analytics", .arr ((Wrangler.list w "analytics_engine_datasets").map (fun a =>
+      .obj [("binding", a.at_ "binding"), ("dataset", .str (Wrangler.dataset a))]))),
+    ("ai", (w.at_ "ai").at_ "binding"), ("assets", (w.at_ "assets").at_ "binding"), ("compatibilityDate", w.at_ "compatibility_date"),
+    ("sqliteClasses", J.strs ((Wrangler.list w "migrations").map (fun m => m.getStrs "new_sqlite_classes")).flatten),
+    ("doSqliteDir", .str (state ++ "/do-sqlite")), ("rules", .arr (Wrangler.list w "rules")), ("doIdleMs", J.nat e.doIdleMs),
+    ("caged", .bool caged), ("egress", .bool (caged && egress))]
+
+/-- Node's own flags: export conditions as wrangler bundles, the permission
+model, the heap's size. -/
+def nodeArgs (e : AppEntry) (ctx : Ctx) (dir state : String) : List String :=
+  let rt := Path'.parent ctx.hostJs
+  ["--conditions=workerd", "--conditions=worker", "--conditions=browser"]
+  ++ (if !e.sandbox then [] else
+    ["--permission"] ++ (if ctx.nodeNet then ["--allow-net"] else [])
+    ++ ([dir, rt] ++ e.allowRead).map (fun p => "--allow-fs-read=" ++ p)
+    ++ (([state ++ "/do-sqlite"] ++ e.allowWrite).map (fun p => ["--allow-fs-read=" ++ p, "--allow-fs-write=" ++ p])).flatten)
+  ++ (match e.memoryMb with
+    | some mb => [s!"--max-old-space-size={mb}"]
+    | none => [])
+
+/-- `host:port` pairs, `http://` in front allowed. -/
+def connectTargets (xs : List String) : List (String × Nat) :=
+  xs.filterMap (fun s =>
+    let s := if s.startsWith "http://" then s.drop 7 else s
+    match s.lastIndexOf? ":" with
+    | none => none
+    | some i => match (s.drop (i + 1)).toNat? with
+      | some p => some (((s.take i).replace "[" "").replace "]" "", p)
+      | none => none)
+
+abbrev CageFns := (String → Cmd → Co Cmd) × Option (String → Stop → Co Unit)
+
+def cageOf (f : Option (Cage → CageFns)) (c : Cage) : Option (String → Cmd → Co Cmd) × Option (String → Stop → Co Unit) :=
+  match f with
+  | none => (none, none)
+  | some f => (some (f c).1, (f c).2)
+
+namespace App
+
+/-- Reads an app from `codeDir` and starts its Workers. Secrets still come
+from the folder in the settings: deployed versions hold none. -/
+def build (e : AppEntry) (ctx : Ctx) (codeDir name : String) (sh : Shared) : Co App := do
+  let real ← io (Fs.real? codeDir)
+  if real.isNone then bailMsg s!"找不到應用資料夾 {codeDir}"
+  let dir := real.getD codeDir
+  let w ← Wrangler.load dir e.env
+  let grants ← io (if e.installed then loadGrants ctx.stateRoot name else pure (.obj []))
+  let w :=
+    if e.installed then ownQueues (w.set "services" (.arr (Wrangler.services w ++ (grants.at_ "services").items))) name
+    else w
+  for (k, why) in Wrangler.unsupportedIn w do
+    io (logWarn s!"[{name}] wrangler 設定的 {k}：{why}")
+  let state := ctx.stateRoot ++ "/" ++ name
+  Fs.mkdirs (state ++ "/do-sqlite")
+  let mut d1 : List (String × Db) := []
+  for db in Wrangler.d1s w do
+    let d ← D1.openDb s!"{state}/d1/{Wrangler.dbName db}.sqlite"
+    d1 := d1 ++ [(db.getStr "binding", d)]
+  if e.d1Migrate then migrateAll dir name w d1
+  initD1 dir name e d1
+  let vars ← allVars e ctx dir name w
+  let hyper ← io (hyperdrives w vars)
+  let may := fun (k : String) => !e.installed || grants.getBool k false
+  let caged := ctx.sandbox.isSome && (e.untrusted || e.isolate)
+  let spec ← io (workerSpec e ctx dir name state sh.token w vars hyper (may "network") caged (may "network"))
+  let specText ← io spec.text
+  let assets ← io (if (w.at_ "assets").isNull then pure none else (do
+    let a ← Assets.new dir (w.at_ "assets")
+    return some a) : IO (Option Assets))
+  let admin := (((ctx.granted.lookup name).getD []).lookup "LEECLOUD_ADMIN_URL").toList
+  let cage := cageOf (if caged then ctx.sandbox else none) ⟨name, [Path'.parent ctx.hostJs, dir] ++ e.allowRead,
+    [state ++ "/do-sqlite"] ++ e.allowWrite, may "network", connectTargets (e.allowConnect ++ admin), e.memoryMb⟩
+  let kv ← Kv.openDb (state ++ "/kv.sqlite")
+  let durable ← Durable.openDb (state ++ "/durable.sqlite")
+  let vectors ← Vectors.openDb (state ++ "/vectorize.sqlite")
+  let pool ← (if (Wrangler.main? w).isNone then pure none else do
+    let p ← Pool.start ⟨name, ctx.node, ctx.hostJs, dir, specText, nodeArgs e ctx dir state, e.maxBlockMs, ctx.sockDir,
+      sh.token, sh.logs, (match (match e.idleTimeout with
+        | some n => some n
+        | none => ctx.idleTimeout) with
+        | some 0 => none
+        | t => t), cage.1, cage.2⟩ e.instances
+    return some p : Co (Option Pool))
+  let r2 ← io (IO.mkRef none)
+  let rates ← io (IO.mkRef HashMap.empty)
+  return ⟨name, dir, w, assets, pool, d1, kv, r2, durable, vectors, rates, state, ctx.dev, may "email", may "ai", sh,
+    ctx.trusted, ctx.trust⟩
+
+/-- Closes the databases of a version that is gone. -/
+def closeDbs (a : App) : IO Unit := do
+  for (_, d) in a.d1 do d.close
+  a.kv.close
+  a.durable.close
+  a.vectors.close
+  match ← a.r2.get with
+  | some r => r.db.close
+  | none => pure ()
+
+/-- The R2 store, made when it is first used. -/
+def r2Store (a : App) : Co R2 := do
+  match ← io a.r2.get with
+  | some r => return r
+  | none => do
+    let r ← R2.openAt (a.state ++ "/r2")
+    io (a.r2.set (some r))
+    return r
+
+/-- A fixed window: at most `limit` in `period` seconds. `none`: no such binding. -/
+def rateLimit (a : App) (binding key : String) : IO (Option Bool) := do
+  match (Wrangler.list a.cfg "ratelimits").find? (fun r => r.getStr "name" == binding) with
+  | none => return none
+  | some r => do
+    let s := r.at_ "simple"
+    let now ← nowSecs
+    let win := now / Nat.max 1 (s.getNat "period" 60)
+    let k := binding ++ "\n" ++ key
+    let m ← a.rates.get
+    let n := match m.get? k with
+      | some (w, n) => if w == win then n + 1 else 1
+      | none => 1
+    a.rates.set default
+    let m := if m.size > 100000 then m.filter (fun _ v => v.1 == win) else m
+    a.rates.set (m.insert k (win, n))
+    return some (decide (n ≤ s.getNat "limit" 0))
+
+/-- The process that owns a Durable Object id. -/
+def affinity (id : String) : Nat := (hexNat ((id.data.filter (fun c => (J.hexDigit c.toNat).isSome)).take 8 |> String.mk)).getD 0
+
+def push (a : App) (kind msg : String) (echo : Bool) : IO Unit := a.shared.logs.push kind msg echo
+
+end App
+
+namespace Slot
+
+/-- Loads an app for the first time, from `codeDir`. -/
+def create (e : AppEntry) (ctx : Ctx) (codeDir : String) : Co Slot := do
+  let name ← appName e
+  let state := ctx.stateRoot ++ "/" ++ name
+  let wf ← Db.openFile (state ++ "/workflows.sqlite")
+  let _ ← wf.script "CREATE TABLE IF NOT EXISTS instances (
+               wf TEXT NOT NULL, id TEXT NOT NULL, status TEXT NOT NULL, params TEXT NOT NULL,
+               output TEXT, error TEXT, wake_at INTEGER, waiting_for TEXT,
+               created INTEGER NOT NULL, updated INTEGER NOT NULL,
+               PRIMARY KEY (wf, id)) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS steps (
+               wf TEXT NOT NULL, id TEXT NOT NULL, name TEXT NOT NULL, result TEXT NOT NULL,
+               PRIMARY KEY (wf, id, name)) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS events (
+               seq INTEGER PRIMARY KEY AUTOINCREMENT, wf TEXT NOT NULL, id TEXT NOT NULL,
+               type TEXT NOT NULL, payload TEXT NOT NULL, consumed INTEGER NOT NULL DEFAULT 0);
+             UPDATE instances SET status = 'queued' WHERE status = 'running';"
+  let logs ← Logs.new name (if e.logFiles then some (state ++ "/logs") else none) (e.logMaxMb * 1048576)
+  let sh ← io (do
+    let c ← Caches.new e.cacheMb
+    let wake ← Bell.new
+    let token ← randomHex 16
+    let m ← Metrics.new
+    return (⟨c, wf, wake, token, m, logs⟩ : Shared))
+  let app ← App.build e ctx codeDir name sh
+  io (do
+    let cur ← IO.mkRef app
+    let bg ← Stop.new
+    let bgr ← IO.mkRef bg
+    let st ← Stop.new
+    return ⟨name, e, sh, cur, bgr, st⟩)
+
+def get (s : Slot) : IO App := s.current.get
+
+end Slot
