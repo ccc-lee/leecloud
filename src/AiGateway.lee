@@ -1,0 +1,277 @@
+/-!
+The AI Gateway: a proxy between programs and LLM providers that logs,
+caches, limits and tries again.
+
+    http://<host>/<gateway>/<provider>/<the provider's own path>
+    http://localhost:8790/default/openai/v1/chat/completions
+
+Request headers: `cf-aig-cache-ttl` (seconds, turns the cache on),
+`cf-aig-skip-cache: true`. The answer's `cf-aig-cache-status` is HIT or MISS.
+`GET /__logs?limit=50` shows the latest requests.
+
+The universal endpoint, `POST /<gateway>` with a list of steps
+`{provider, endpoint, headers, query}`, answers with the first that succeeds
+and names it in `cf-aig-step`.
+-/
+
+import Registry
+
+structure AiGateway where
+  db : Db
+  /-- Seconds that answers are kept when the request does not say. -/
+  ttl : Nat
+  retries : Nat
+  /-- Requests in a period of seconds, for each gateway. -/
+  limit : Option (Nat × Nat)
+  providers : List (String × String)
+  trust : Trust
+  /-- Gateway: the period and the requests in it. -/
+  windows : IO.Ref (List (String × Nat × Nat))
+
+namespace AiGateway
+
+def builtin : List (String × String) := [
+  ("openai", "https://api.openai.com"), ("anthropic", "https://api.anthropic.com"), ("nvidia", "https://integrate.api.nvidia.com"),
+  ("deepseek", "https://api.deepseek.com"), ("openrouter", "https://openrouter.ai/api"), ("groq", "https://api.groq.com/openai"),
+  ("mistral", "https://api.mistral.ai"), ("google-ai-studio", "https://generativelanguage.googleapis.com"),
+  ("zhipu", "https://open.bigmodel.cn/api/paas"), ("moonshot", "https://api.moonshot.cn")]
+
+def maxBody : Nat := 33554432
+def maxCached : Nat := 8388608
+
+def new (root : String) (trust : Trust) (j : J) : Co AiGateway := do
+  let d ← Db.openFile (root ++ "/ai-gateway.sqlite")
+  let _ ← d.script "CREATE TABLE IF NOT EXISTS logs (
+               id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, gateway TEXT, provider TEXT, path TEXT,
+               model TEXT, status INTEGER, duration_ms REAL, cached INTEGER, req_bytes INTEGER, resp_bytes INTEGER);
+             CREATE TABLE IF NOT EXISTS cache (
+               key TEXT PRIMARY KEY, status INTEGER, content_type TEXT, body BLOB, expires INTEGER);"
+  let w ← io (IO.mkRef [])
+  let l := j.at_ "rate_limit"
+  let own := (j.at_ "providers").fields.map (fun p => (p.1, (p.2.str?).getD ""))
+  return ⟨d, j.getNat "cache_ttl" 0, j.getNat "retries" 0, if l.isObj then some (l.getNat "limit" 0, Nat.max 1 (l.getNat "period" 60)) else none,
+    own ++ builtin, trust, w⟩
+
+def base (g : AiGateway) (provider : String) : Option String :=
+  (g.providers.lookup provider).map (fun s => s.dropRightWhile' '/')
+
+/-- Counts a request; false when the gateway has had its share. -/
+def allow (g : AiGateway) (gateway : String) : IO Bool := do
+  match g.limit with
+  | none => return true
+  | some (max, period) => do
+    let now ← nowSecs
+    let w := now / period
+    let l ← g.windows.get
+    let n := match l.lookup gateway with
+      | some (w', n) => if w' == w then n + 1 else 1
+      | none => 1
+    g.windows.set ((gateway, w, n) :: l.filter (fun p => p.1 != gateway))
+    return decide (n ≤ max)
+
+/-- One line of the log, begun when the request came. -/
+structure Entry where
+  gateway : String
+  provider : String
+  path : String
+  model : String
+  /-- µs, monotonic. -/
+  start : Nat
+  sent : Nat
+
+def record (g : AiGateway) (e : Entry) (status got : Nat) (cached : Bool) : Co Unit := do
+  let now ← io nowMs
+  let t ← io monoUs
+  let us := t - e.start
+  let _ ← (g.db.run "INSERT INTO logs (ts, gateway, provider, path, model, status, duration_ms, cached, req_bytes, resp_bytes) VALUES (?,?,?,?,?,?,?,?,?,?)"
+    [.nat now, .text e.gateway, .text e.provider, .text e.path, .text e.model, .nat status,
+      .num (usToMs us), .nat (if cached then 1 else 0), .nat e.sent, .nat got]).attempt
+  return ()
+
+def logs (g : AiGateway) (q : List (String × String)) : Co Resp := do
+  let n := Nat.max 1 (Nat.min 1000 (((q.lookup "limit").bind String.toNat?).getD 50))
+  let names := ["ts", "gateway", "provider", "path", "model", "status", "duration_ms", "cached", "req_bytes", "resp_bytes"]
+  let texts := ["gateway", "provider", "path", "model"]
+  let rows ← g.db.rows s!"SELECT {", ".intercalate names} FROM logs ORDER BY id DESC LIMIT ?" [.nat n] (fun st => do
+    let mut out : List (String × J) := []
+    for (k, i) in names.zip (List.range names.length) do
+      let s ← colStr i st
+      out := (k, if texts.contains k then J.str s else if k == "cached" then J.bool (s == "1") else J.num s) :: out
+    return J.obj out.reverse)
+  io (Resp.json 200 (.obj [("logs", .arr rows)]))
+
+def error (status : Nat) (m : String) : Co Resp := io (Resp.json status (.obj [("error", .str m)]))
+
+/-- A provider's headers that go on to the caller. -/
+def passOn (hs : Headers) : Headers :=
+  hs.filter (fun p => !(["connection", "transfer-encoding", "content-length", "keep-alive"].contains p.1))
+
+def request (g : AiGateway) (method url : String) (hs : Headers) (body : Buf) (n : Nat) : Co (Reply × Conn) := do
+  -- a copy, since the body may be needed again
+  let src ← io (do
+    let b ← Buf.new
+    b.putAll body
+    bufSource b n)
+  fetch g.trust method url hs (if n == 0 && (method == "GET" || method == "HEAD") then none else some src)
+
+def closeIt (r : Res (Reply × Conn)) : Co Unit :=
+  match r with
+  | .ok (_, c) => c.close
+  | .error _ => pure ()
+
+/-- Again after 429, a 5xx or no answer, waiting longer each time. -/
+partial def persist (g : AiGateway) (method url : String) (hs : Headers) (body : Buf) (n tries : Nat) : Co (Reply × Conn) := do
+  let r ← (g.request method url hs body n).attempt
+  let again := match r with
+    | .ok (r, _) => r.status == 429 || r.status ≥ 500
+    | .error _ => true
+  if !again || tries ≥ g.retries then ofRes r
+  else do
+    closeIt r
+    sleepMs (1000 * 2 ^ tries)
+    g.persist method url hs body n (tries + 1)
+
+/-- Passes an answer on as it comes, keeping count of it and, for the cache,
+a copy. `done` gets the bytes when all of it has come. -/
+def tee (r : Reply) (c : Conn) (head : Headers) (keepCopy : Bool) (done : Bool → Nat → Buf → Co Unit) : Co Resp := do
+  let copy ← io Buf.new
+  let size ← io (IO.mkRef 0)
+  let whole ← io (IO.mkRef false)
+  let src : Source := ⟨fun out => do
+    let before ← io out.len
+    let more ← r.body.next out
+    let after ← io out.len
+    io (size.add (after - before))
+    if keepCopy && (← io copy.len) + (after - before) ≤ maxCached then io (copy.putBuf out before (after - before))
+    if !more then io (whole.set true)
+    return more, r.body.len⟩
+  return ⟨r.status, head, .stream src (do
+    c.close
+    let all ← io whole.get
+    let n ← io size.get
+    let _ ← (done all n copy).attempt
+    io copy.free), none, false⟩
+
+def cached (g : AiGateway) (key : String) : Co (Option (Nat × String × Buf)) := do
+  let now ← io nowSecs
+  g.db.first "SELECT status, content_type, body FROM cache WHERE key = ? AND expires > ?" [.text key, .nat now] (fun st => do
+    let s ← colNat 0 st
+    let t ← colStr 1 st
+    let b ← colBuf 2 st
+    return (s, t, b))
+
+/-- What an answer depends on, the caller's key too: nobody gets another's. -/
+def cacheKey (provider target : String) (hs : Headers) (body : Buf) : IO String := do
+  let h ← C.hashNew (u 256)
+  C.hashStr h ("\n".intercalate [provider, target, Headers.getD hs "authorization" "", Headers.getD hs "x-api-key" "", ""])
+  C.hashBuf h (u body.h) (u 0) (u nowhere)
+  C.hashHex h
+
+def modelOf (body : Buf) : IO String := do
+  let j ← J.parseBufD body
+  return j.getStr "model"
+
+def one (g : AiGateway) (gateway provider rest : String) (req : Req) (body : Buf) : Co Resp := do
+  match g.base provider with
+  | none => return Resp.text 404 s!"AI Gateway：不認識的供應商 {provider}\n"
+  | some b => do
+    let start ← io monoUs
+    let model ← io (modelOf body)
+    let n ← io body.len
+    let e : Entry := ⟨gateway, provider, rest, model, start, n⟩
+    let target := rest ++ (match req.query with
+      | some q => "?" ++ q
+      | none => "")
+    let hs := req.headers
+    let ttl := ((Headers.get? hs "cf-aig-cache-ttl").bind String.toNat?).getD g.ttl
+    let keep := ttl > 0 && Headers.get? hs "cf-aig-skip-cache" != some "true"
+    let key ← io (if keep then cacheKey provider target hs body else pure "")
+    let hit ← (if keep then g.cached key else pure none : Co (Option (Nat × String × Buf)))
+    match hit with
+    | some (st, t, data) => do
+      let k ← io data.len
+      g.record e st k true
+      return ⟨st, [("content-type", t), ("cf-aig-cache-status", "HIT")], .buf data, none, false⟩
+    | none => do
+      let own := hs.filter (fun p => !(["host", "content-length", "connection", "transfer-encoding", "accept-encoding", "expect"].contains p.1)
+        && !(p.1.startsWith "cf-aig-"))
+      match ← (g.persist req.method (b ++ "/" ++ target) own body n 0).attempt with
+      | .error x => do
+        g.record e 502 0 false
+        return Resp.text 502 s!"AI Gateway：連不到上游：{x.msg}\n"
+      | .ok (r, c) => do
+        let good := keep && r.status ≥ 200 && r.status < 300 && (Headers.get? r.headers "content-encoding").isNone
+        let kind := Headers.getD r.headers "content-type" "application/octet-stream"
+        tee r c (("cf-aig-cache-status", "MISS") :: passOn r.headers) good (fun all size copy => do
+          g.record e r.status size false
+          let k ← io copy.len
+          if good && all && k == size then
+            let now ← io nowSecs
+            let _ ← g.db.run "DELETE FROM cache WHERE expires <= ?" [.nat now]
+            let _ ← g.db.run "INSERT OR REPLACE INTO cache VALUES (?, ?, ?, ?, ?)"
+              [.text key, .nat r.status, .text kind, .blob copy, .nat (now + ttl)]
+            pure ())
+
+/-- One step of the universal endpoint: its answer, and whether to stop here. -/
+def step (g : AiGateway) (gateway : String) (i : Nat) (s : J) : Co (Resp × Bool) := do
+  let provider := s.getStr "provider"
+  let path := (s.getStr "endpoint").dropWhile (fun c => c == '/')
+  match g.base provider with
+  | none => return (Resp.text 400 s!"AI Gateway：不認識的供應商 {provider}\n", false)
+  | some b => do
+    let start ← io monoUs
+    let t ← io (s.at_ "query").text
+    let e : Entry := ⟨gateway, provider, path, (s.at_ "query").getStr "model", start, t.byteLen⟩
+    let own := (s.at_ "headers").fields.filterMap (fun p => p.2.str?.map (fun v => (p.1.toLower, v)))
+    let hs := if (Headers.get? own "content-type").isSome then own else ("content-type", "application/json") :: own
+    let src ← io (textSource t)
+    match ← (fetch g.trust "POST" (b ++ "/" ++ path) hs (some src)).attempt with
+    | .error x => do
+      g.record e 502 0 false
+      io (logWarn s!"AI Gateway：第 {i} 步（{provider}）連不上：{x.msg}，換下一個")
+      return (Resp.text 502 s!"AI Gateway：連不到 {provider}：{x.msg}\n", false)
+    | .ok (r, c) => do
+      let head := ("cf-aig-step", toString i) :: passOn r.headers
+      if r.status ≥ 200 && r.status < 300 then
+        let x ← tee r c head false (fun _ size _ => g.record e r.status size false)
+        return (x, true)
+      else
+        let t ← (r.body.text).attempt
+        c.close
+        g.record e r.status 0 false
+        io (logWarn s!"AI Gateway：第 {i} 步（{provider}）回 {r.status}，換下一個")
+        return (⟨r.status, head, .text (match t with
+          | .ok s => s
+          | .error _ => ""), none, false⟩, false)
+
+def steps (g : AiGateway) (gateway : String) (last : Resp) : Nat → List J → Co Resp
+  | _, [] => pure last
+  | i, s :: rest => do
+    let (r, stop) ← g.step gateway i s
+    if stop then return r else g.steps gateway r (i + 1) rest
+
+def handle (g : AiGateway) (req : Req) : Co Resp := do
+  if req.path == "/__logs" && req.method == "GET" then
+    let q ← io (queryParams (req.query.getD ""))
+    let r ← g.logs q
+    return r
+  let parts := (req.path.dropWhile (fun c => c == '/')).splitOn "/"
+  let gateway := parts.headD ""
+  let provider := parts.getD 1 ""
+  let rest := "/".intercalate (parts.drop 2)
+  let ok ← io (g.allow gateway)
+  if !ok then
+    let now ← io monoUs
+    g.record ⟨gateway, provider, rest, "", now, 0⟩ 429 0 false
+    let r ← error 429 "AI Gateway 限流"
+    return r
+  scoped (fun body => do
+    req.body.readInto body maxBody
+    if provider.isEmpty && req.method == "POST" then
+      let j ← io (J.parseBufD body)
+      match j with
+      | .arr xs => g.steps gateway (Resp.text 400 "沒有任何步驟\n") 0 xs
+      | _ => error 400 "body 要是步驟陣列"
+    else g.one gateway provider rest req body)
+
+end AiGateway

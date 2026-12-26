@@ -375,6 +375,9 @@ def serveProblem (j : J) : Option String :=
    sub_ "tls.acme" (j.at_ "tls") "acme" [("domains", "S"), ("email", "S"), ("production", "b"), ("on_demand", "b"), ("directory", "s"),
      ("ca_root", "s"), ("cache_dir", "s"), ("wildcard", "S"), ("dns", "t")],
    sub_ "tls.acme.dns" ((j.at_ "tls").at_ "acme") "dns" [("provider", "s!"), ("api_token", "s"), ("api_url", "s"), ("propagation_seconds", "n")],
+   tab "isolation" [("mode", "s"), ("user", "s"), ("cpu", "f"), ("pids", "n"), ("tmp_mb", "n")],
+   tab "ai_gateway" [("port", "n!"), ("cache_ttl", "n"), ("retries", "n"), ("rate_limit", "t"), ("providers", "t")],
+   sub_ "ai_gateway.rate_limit" (j.at_ "ai_gateway") "rate_limit" [("limit", "n!"), ("period", "n!")],
    tab "replicate" [("target", "s!"), ("endpoint", "s"), ("region", "s"), ("access_key_id", "s"), ("secret_access_key", "s"),
      ("interval", "n"), ("keep", "n")],
    (j.at_ "app").items.findSome? (appShape.check true "[[app]] ")].findSome? id

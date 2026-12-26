@@ -53,7 +53,7 @@ export default {
 };`;
 
 test('籠子：檔案、本機網路、出口代理、綁定、cgroup', { skip }, async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'rc-iso-'));
+  const dir = mkdtempSync(join(tmpdir(), 'lc-iso-'));
   // 以 root 跑時 Worker 換成 leecloud-worker：測試的暫存資料夾要讓它進得去（實際部署的資料夾本來就是 755）
   chmodSync(dir, 0o755);
   const app = (name, files) => {

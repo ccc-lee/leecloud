@@ -16,6 +16,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <pwd.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -33,6 +34,11 @@
 #ifdef __linux__
 #include <sys/epoll.h>
 #include <sys/prctl.h>
+#include <linux/audit.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <stddef.h>
+#include <sys/syscall.h>
 #include <grp.h>
 #endif
 #include <brotli/encode.h>
@@ -1128,16 +1134,59 @@ u64 lc_conn_stale(u64 h) { conn_t *c = P(conn_t, h); uint8_t b; ssize_t k = recv
 
 /* ---------------------------------------------------------------- child processes */
 
-typedef struct { char **argv, **envp; size_t na, ne; char *cwd; int in, out, err; pid_t pid; int done, status; uint64_t uid, gid; char *cgroup; int seccomp, keep; } proc_t;
+typedef struct { char **argv, **envp; size_t na, ne; char *cwd; int in, out, err; pid_t pid; int done, status; uint64_t uid, gid; char *cgroup, *keep; } proc_t;
 static void push_s(char ***v, size_t *n, const char *s) { *v = xr(*v, (*n + 2) * sizeof(char *)); (*v)[(*n)++] = strdup(s); (*v)[*n] = NULL; }
-u64 lc_proc_new(void) { proc_t *p = xm(sizeof *p); memset(p, 0, sizeof *p); p->in = p->out = p->err = -1; p->uid = p->gid = NONE_POS; p->seccomp = p->keep = -1; p->envp = xm(sizeof(char *)); p->envp[0] = NULL; return U(p); }
+u64 lc_proc_new(void) { proc_t *p = xm(sizeof *p); memset(p, 0, sizeof *p); p->in = p->out = p->err = -1; p->uid = p->gid = NONE_POS; p->envp = xm(sizeof(char *)); p->envp[0] = NULL; return U(p); }
 unit_t lc_proc_arg(u64 h, const char *s) { proc_t *p = P(proc_t, h); push_s(&p->argv, &p->na, s); return 0; }
 unit_t lc_proc_env(u64 h, const char *s) { proc_t *p = P(proc_t, h); push_s(&p->envp, &p->ne, s); return 0; }
 unit_t lc_proc_cwd(u64 h, const char *s) { P(proc_t, h)->cwd = strdup(s); return 0; }
 unit_t lc_proc_user(u64 h, u64 uid, u64 gid) { proc_t *p = P(proc_t, h); p->uid = uid; p->gid = gid; return 0; }
 unit_t lc_proc_cgroup(u64 h, const char *s) { P(proc_t, h)->cgroup = strdup(s); return 0; }
-/* Hands the file open at fd to the child as descriptor 10. */
-unit_t lc_proc_keep(u64 h, u64 fd) { P(proc_t, h)->keep = (int)fd; return 0; }
+/* uid << 32 | gid, plus 1; 0 for no such user. */
+u64 lc_user_id(const char *name) { struct passwd *w = getpwnam(name); return w ? ((u64)w->pw_uid << 32 | (u64)w->pw_gid) + 1 : 0; }
+/* Writes the seccomp filter for caged Workers: the system calls that they have no use
+ * for, and that attacks on the kernel begin with, fail with EPERM; the rest pass. */
+#if defined(__linux__) && (defined(__x86_64__) || defined(__aarch64__))
+u64 lc_seccomp_file(const char *path) {
+    static const long deny[] = {
+        SYS_ptrace, SYS_process_vm_readv, SYS_process_vm_writev, SYS_mount, SYS_umount2, SYS_pivot_root, SYS_setns, SYS_keyctl, SYS_add_key,
+        SYS_request_key, SYS_bpf, SYS_userfaultfd, SYS_perf_event_open, SYS_kexec_load, SYS_kexec_file_load, SYS_init_module, SYS_finit_module,
+        SYS_delete_module, SYS_swapon, SYS_swapoff, SYS_reboot, SYS_acct, SYS_quotactl, SYS_open_by_handle_at, SYS_name_to_handle_at, SYS_syslog,
+        SYS_io_uring_setup, SYS_io_uring_enter, SYS_io_uring_register, SYS_fanotify_init, SYS_move_mount, SYS_open_tree, SYS_fsopen, SYS_fsconfig,
+        SYS_fsmount, SYS_fspick,
+#ifdef __x86_64__
+        SYS_iopl, SYS_ioperm, SYS_modify_ldt, SYS_uselib,
+#endif
+    };
+#ifdef __x86_64__
+    const uint32_t arch = AUDIT_ARCH_X86_64;
+#else
+    const uint32_t arch = AUDIT_ARCH_AARCH64;
+#endif
+    enum { N = sizeof deny / sizeof *deny };
+    struct sock_filter f[N + 7]; int k = 0;
+    f[k++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, arch));
+    f[k++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, arch, 1, 0);
+    f[k++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, 0x80000000u /* kill the process */);
+    f[k++] = (struct sock_filter)BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr));
+#ifdef __x86_64__
+    f[k++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, 0x40000000u /* x32 */, N + 1, 0);
+#endif
+    for (int i = 0; i < N; i++) f[k++] = (struct sock_filter)BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (uint32_t)deny[i], (uint8_t)(N - i), 0);
+    f[k++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW);
+    f[k++] = (struct sock_filter)BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM);
+    int d = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    size_t n = (size_t)k * sizeof *f;
+    int ok = d >= 0 && write(d, f, n) == (ssize_t)n;
+    if (!ok) set_errno();
+    if (d >= 0) close(d);
+    return (u64)ok;
+}
+#else
+u64 lc_seccomp_file(const char *path) { (void)path; set_err("unsupported"); return 0; }
+#endif
+/* A file that the child gets open as descriptor 10 (opened before it changes user). */
+unit_t lc_proc_keep(u64 h, const char *path) { P(proc_t, h)->keep = strdup(path); return 0; }
 u64 lc_proc_start(u64 h) {
     proc_t *p = P(proc_t, h);
     int i[2], o[2], e[2], x[2];
@@ -1154,11 +1203,11 @@ u64 lc_proc_start(u64 h) {
         setpgid(0, 0);
         signal(SIGPIPE, SIG_DFL); signal(SIGTERM, SIG_DFL); signal(SIGINT, SIG_DFL); signal(SIGCHLD, SIG_DFL);
         dup2(i[0], 0); dup2(o[1], 1); dup2(e[1], 2);
-        if (p->keep >= 0) { dup2(p->keep, 10); fcntl(10, F_SETFD, 0); }
+        if (p->keep) { int f = open(p->keep, O_RDONLY); if (f < 0) bad = errno; else if (f != 10) { dup2(f, 10); close(f); } }
         if (p->cgroup) { int f = open(p->cgroup, O_WRONLY); if (f >= 0) { ssize_t k = write(f, "0", 1); (void)k; close(f); } }
 #ifdef __linux__
         prctl(PR_SET_PDEATHSIG, SIGKILL);
-        if (p->gid != NONE_POS) { if (setgroups(0, NULL) || setgid((gid_t)p->gid)) bad = errno; }
+        if (!bad && p->gid != NONE_POS) { if (setgroups(0, NULL) || setgid((gid_t)p->gid)) bad = errno; }
         if (!bad && p->uid != NONE_POS && setuid((uid_t)p->uid)) bad = errno;
 #endif
         if (!bad && p->cwd && chdir(p->cwd)) bad = errno;
@@ -1195,7 +1244,7 @@ unit_t lc_proc_free(u64 h) {
     proc_t *p = P(proc_t, h);
     for (size_t i = 0; i < p->na; i++) free(p->argv[i]);
     for (size_t i = 0; i < p->ne; i++) free(p->envp[i]);
-    free(p->argv); free(p->envp); free(p->cwd); free(p->cgroup);
+    free(p->argv); free(p->envp); free(p->cwd); free(p->cgroup); free(p->keep);
     if (p->in >= 0) close(p->in);
     if (p->out >= 0) close(p->out);
     if (p->err >= 0) close(p->err);

@@ -1,0 +1,99 @@
+/-!
+The egress proxy: the only way out for a Worker in a cage without a network
+(`[isolation]`). Each pool that may reach the internet has a Unix socket;
+inside, `HTTP(S)_PROXY` leads to it. Names are looked up here, outside the
+cage, and only addresses on the internet are connected to: not this machine,
+nor private networks, whatever the Worker does.
+-/
+
+import Proxy
+
+namespace Egress
+
+/-- An IPv4 address on the internet. -/
+def public4 (a b c : Nat) : Bool :=
+  !(a == 0 || a == 10 || a == 127 || a ≥ 224 || (a == 100 && b ≥ 64 && b < 128) || (a == 169 && b == 254)
+    || (a == 172 && b ≥ 16 && b < 32) || (a == 192 && b == 168) || (a == 192 && b == 0 && (c == 0 || c == 2))
+    || (a == 198 && (b == 18 || b == 19)) || (a == 198 && b == 51 && c == 100) || (a == 203 && b == 0 && c == 113))
+
+/-- 16 bytes, IPv4 as `::ffff:a.b.c.d`. The kinds of IPv6 address that carry an
+IPv4 one (NAT64, 6to4) go by that one. -/
+def isPublic (b : List Nat) : Bool :=
+  let at_ := fun (i : Nat) => b.getD i 0
+  let v4 := fun (i : Nat) => public4 (at_ i) (at_ (i + 1)) (at_ (i + 2))
+  let zeros := fun (n : Nat) => (b.take n).all (fun x => x == 0)
+  if b.length != 16 then false
+  else if zeros 10 && at_ 10 == 255 && at_ 11 == 255 then v4 12
+  else if zeros 10 then false
+  else if at_ 0 == 0 && at_ 1 == 100 && at_ 2 == 255 && at_ 3 == 155 then v4 12
+  else if at_ 0 == 32 && at_ 1 == 2 then v4 2
+  else at_ 0 ≥ 32 && at_ 0 < 64
+
+def publicIp (ip : String) : IO Bool := do
+  match ← ipBytes ip with
+  | some b => return isPublic b
+  | none => return false
+
+/-- The addresses to connect to, all of them on the internet, unless the
+app's `allow_connect` names the service. -/
+def resolve (host : String) (port : Nat) (allow : List (String × Nat)) : Co (List String) := do
+  let host := ((host.replace "[" "").replace "]" "").toLower
+  let ips ← (lookupHost host).context s!"查不到 {host}"
+  if allow.any (fun p => p.2 == port && p.1.toLower == host) then return ips
+  if ips.isEmpty then bailMsg s!"查不到 {host}"
+  for ip in ips do
+    let ok ← io (publicIp ip)
+    if !ok then bailMsg s!"{host}（{ip}）：只能連到網際網路上的位址"
+  return ips
+
+def refuse (c : Conn) (status msg : String) : Co Unit :=
+  c.send s!"HTTP/1.1 {status}\r\ncontent-type: text/plain; charset=utf-8\r\ncontent-length: {msg.byteLen}\r\nconnection: close\r\n\r\n{msg}"
+
+/-- Connects, or says why not. -/
+def reach (c : Conn) (host : String) (port : Nat) (allow : List (String × Nat)) (f : Conn → Co Unit) : Co Unit := do
+  match ← (resolve host port allow).attempt with
+  | .error e => refuse c "403 Forbidden" e.msg
+  | .ok ips => match ← (connectAny host port 10000 ips).attempt with
+    | .error e => refuse c "502 Bad Gateway" e.msg
+    | .ok up => f up
+
+/-- `CONNECT host:port`, or a request with a whole `http://` address. That one
+is for a single request: the connection must not be used for another host. -/
+def handle (allow : List (String × Nat)) (c : Conn) : Co Unit := do
+  match ← readHead c with
+  | none => return ()
+  | some (first, hs) => match first.splitOn " " with
+    | [m, target, ver] =>
+      if m.toUpper == "CONNECT" then
+        let (host, port) := splitPort target 0
+        reach c host port allow (fun up => do
+          c.send "HTTP/1.1 200 Connection Established\r\n\r\n"
+          c.splice up)
+      else match (if target.startsWith "http://" then Url.parse? target else none) with
+        | none => refuse c "400 Bad Request" "只接受 CONNECT 或 http:// 的絕對網址"
+        | some x => reach c x.host x.port allow (fun up => do
+            let own := hs.filter (fun p => !(["proxy-connection", "proxy-authorization", "connection", "keep-alive"].contains p.1))
+            io (do
+              up.out.put s!"{m} {x.target} {ver}\r\n"
+              for (k, v) in own do up.out.put s!"{k}: {v}\r\n"
+              up.out.put "connection: close\r\n\r\n")
+            up.flush
+            c.splice up)
+    | _ => refuse c "400 Bad Request" "請求格式不對"
+
+/-- Listens at `path` until `stop`; `owner` is who may connect. -/
+def serve (path : String) (owner : Option (Nat × Nat)) (allow : List (String × Nat)) (stop : Stop) : Co Unit := do
+  io (Fs.remove path)
+  let l ← io (C.listenUnix path)
+  if l.val == 0 then
+    let e ← io (cErr s!"出口代理 {path}")
+    bail e
+  match owner with
+  | some (uid, gid) => needOk s!"出口代理 {path}" (C.chown path (u uid) (u gid))
+  | none => pure ()
+  spawn (do
+    if !(← io stop.isSet.get) then stop.bell.wait
+    closeListener (l.val - 1) stop)
+  acceptLoop (l.val - 1) stop (fun c _ => handle allow c)
+
+end Egress

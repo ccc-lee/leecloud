@@ -11,7 +11,7 @@ import Remote
 import Init
 import Check
 
-def version : String := "0.3.0"
+def version : String := "0.4.0"
 
 def devOpts : List Opt := [
   ⟨"port", "", true, "監聽的埠（預設 8787）"⟩,
@@ -90,6 +90,14 @@ def serverCommands : List Command := [
   ⟨"serve", "[leecloud.toml]", "依 leecloud.toml 同時跑多個應用（正式部署用）", [], fun p => do
     let c ← loadServe (p.arg 0 "leecloud.toml")
     Server.run version c false⟩,
+  ⟨"ai-gateway", "", "只跑 AI Gateway：LLM 的 log、快取、限流、重試", [o "port" "" true "監聽的埠（預設 8790）",
+    o "bind" "" true "監聽的位址（預設 127.0.0.1）", o "state" "" true "資料存放的資料夾（預設 .leecloud）",
+    o "cache-ttl" "" true "預設快取秒數（預設 0：帶 cf-aig-cache-ttl 才快取）", o "retries" "" true "失敗時重試幾次（預設 2）"], fun p => do
+    let port ← p.nat "port" 8790
+    let ttl ← p.nat "cache-ttl" 0
+    let retries ← p.nat "retries" 2
+    Server.run version { stateDir := p.getD "state" ".leecloud", bind := p.getD "bind" "127.0.0.1", shutdownTimeout := 10,
+      aiGateway := .obj [("port", .nat port), ("cache_ttl", .nat ttl), ("retries", .nat retries)] } false⟩,
   ⟨"init", "[資料夾]", "從範本建立新專案（--list 看所有範本）", [
     o "template" "t" true "範本：hello、typescript、d1、durable-object", o "name" "" true "應用名稱（預設用資料夾名稱）",
     o "force" "" false "資料夾不是空的也寫入", o "list" "" false "列出所有範本"], Init.create⟩,

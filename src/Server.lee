@@ -5,11 +5,12 @@ The whole server: the apps, the bindings API, the entrances, and the end.
 import Bindings
 import Background
 import Admin
-import Native
+import Sandbox
 import S3
 import Tls
 import Images
 import Replica
+import AiGateway
 
 namespace Server
 
@@ -135,7 +136,9 @@ def run (version : String) (cfg : ServeCfg) (dev : Bool) : Co Unit := do
     bail e
   let ca ← io extraCa
   let net ← nodeHasNet cfg.node
-  let ctx : Ctx := ⟨root, cfg.node, net, hostJs, sockDir, dev, grants cfg, cfg.idleTimeout, trusted, ⟨ca, false⟩, none⟩
+  let box ← Sandbox.detect cfg.isolation dev root sockDir
+  let ctx : Ctx := ⟨root, cfg.node, net, hostJs, sockDir, dev, grants cfg, cfg.idleTimeout, trusted, ⟨ca, false⟩,
+    box.map (fun s => s.cages (sockDir ++ "/bindings.sock"))⟩
   let reg ← io (Registry.new cfg.domain)
   let queues ← Queues.openAt (root ++ "/queues.sqlite")
   let analytics ← Analytics.openAt (root ++ "/analytics.sqlite")
@@ -213,6 +216,13 @@ def run (version : String) (cfg : ServeCfg) (dev : Bool) : Co Unit := do
       spawn (serve pub l (edge reg))
       io (logInfo s!"edge：http://<應用名稱>.localhost:{port}（依 Host 分派）")
   | none => pure ()
+  if !cfg.aiGateway.isNull then
+    let g ← AiGateway.new root ctx.trust cfg.aiGateway
+    let port := cfg.aiGateway.getNat "port" 8790
+    let l ← listenOn cfg.bind port
+    fds := fds ++ [l]
+    spawn (serve pub l g.handle)
+    io (logInfo s!"AI Gateway：http://{shownHost cfg.bind}:{port}/<gateway>/<provider>/…")
   if !cfg.s3.isNull then
     let port := cfg.s3.getNat "port" 8780
     let l ← listenOn cfg.bind port

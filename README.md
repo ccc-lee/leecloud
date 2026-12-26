@@ -82,7 +82,14 @@ interval = 10                         # 幾秒檢查一次
 leecloud replica restore --config leecloud.toml --at 2026-12-01T10:00:00Z
 ```
 
-還沒有的：作業系統層級的隔離、AI Gateway。
+AI Gateway 放在程式和 LLM 供應商之間，記錄、快取、限流、失敗重試：
+
+```bash
+leecloud ai-gateway --port 8790
+curl http://localhost:8790/default/openai/v1/chat/completions -H "authorization: Bearer $KEY" -H "cf-aig-cache-ttl: 60" -d '…'
+```
+
+作業系統層級的隔離（`[isolation] mode = "on"`，用 bubblewrap）已經寫好，但還沒有實際測試過，所以預設不開。
 
 ## 哪些不是 Lee
 

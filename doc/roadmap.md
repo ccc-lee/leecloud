@@ -13,7 +13,7 @@ leecloud 仿照 [rucloud](https://github.com/ccc-claude-opus/rucloud)（Rust）�
 | 0.1 | 閘道、靜態檔案、Worker、WebSocket、所有資料綁定、佇列、排程、Workflows、部署與管理 API、指令列 | runtime、platform、durable-sqlite、sockets、html-rewriter、data、dev、dx、check、deploy、ops、domain、dynamic、install、apps | ✓ |
 | 0.2 | S3 相容 API、HTTPS（自備憑證）與轉址、管理 API 走 HTTPS、Images | platform、edge、managed、compat、storage | ✓ |
 | 0.3 | ACME 自動憑證（TLS-ALPN-01、DNS-01 萬用字元、on-demand）、持續複寫與還原 | acme、replicate | ✓ |
-| 0.4 | 作業系統層級的隔離（bubblewrap、cgroup、出口代理）、AI Gateway、native 程式 | isolation、sandbox、ai | ○ |
+| 0.4 | AI Gateway、native 程式、作業系統層級的隔離（bubblewrap、cgroup、出口代理） | ai、native、sandbox、isolation | AI Gateway、native ✓；隔離 ○（寫好了，還沒在有 bubblewrap 的機器上跑過 isolation 測試，預設不開） |
 | 0.5 | 使用說明（綁定、部署、和 Cloudflare 的差異）、Docker、安裝腳本 | 全部 | ○ |
 
 ## 功能對照
@@ -37,19 +37,19 @@ leecloud 仿照 [rucloud](https://github.com/ccc-claude-opus/rucloud)（Rust）�
 | Workflows | 0.1 | `Workflows` |
 | Vectorize、Rate Limiting、Analytics Engine、Hyperdrive（連線字串） | 0.1 | `Vectors`、`App`、`Analytics` |
 | Service bindings（fetch、RPC、具名 entrypoint、props） | 0.1 | `Bindings`、`runtime/` |
-| 寄信（SMTP）、Workers AI（OpenAI 相容後端、用量上限） | 0.1（AI 的測試在 0.4） | `Email`、`Ai` |
+| 寄信（SMTP）、Workers AI（OpenAI 相容後端、用量上限） | 0.1 | `Email`、`Ai` |
 | 部署：版本、不停機切換、rollback、密鑰 | 0.1 | `Deploy`、`Tar` |
 | 執行中新增應用 `[dynamic]`、安裝應用 `[install]` 與權限 | 0.1 | `Deploy`、`Admin` |
 | 管理 API、管理介面、metrics、health、log 與 tail | 0.1 | `Admin`、`Observe`、`web/` |
 | 指令列：dev、serve、init、types、check、d1、kv、r2、deploy、secret、versions、rollback、reload、purge、tail、analytics、backup、restore | 0.1 | `Main`、`Local`、`Remote`、`Init`、`Check` |
-| native 程式 `[[native]]` | 程式在 0.1，測試在 0.4 | `Native` |
+| native 程式 `[[native]]` | 0.1 | `Native` |
 | R2 的 S3 相容 API（SigV4、presigned、分段上傳、aws-chunked） | 0.2 | `S3`、`Sign` |
 | HTTPS、HTTP 轉址、`[admin] host` | 0.2 | `Tls`、`Server` |
 | Images（info、transform、draw、output） | 0.2 | `Images`、`native/img.c` |
 | ACME、萬用字元憑證（Cloudflare、Linode 的 DNS API） | 0.3 | `Acme`、`Dns` |
 | 持續複寫 `[replicate]`、`replica status` / `restore` | 0.3 | `Replica` |
-| 隔離 `[isolation]`、出口代理 | 0.4 | — |
-| AI Gateway | 0.4 | — |
+| 隔離 `[isolation]`、出口代理（還沒實測） | 0.4 | `Sandbox`、`Egress` |
+| AI Gateway、`ai-gateway` 指令 | 0.4 | `AiGateway` |
 
 ## 應用
 

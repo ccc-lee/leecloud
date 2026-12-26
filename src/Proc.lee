@@ -19,8 +19,8 @@ structure Cmd where
   user : Option (Nat × Nat)
   /-- A `cgroup.procs` file to join. -/
   cgroup : Option String
-  /-- A descriptor the child gets as number 10. -/
-  keep : Option Nat
+  /-- A file the child gets open as descriptor 10. -/
+  keep : Option String
 
 def Cmd.of (argv : List String) : Cmd := ⟨argv, [], none, none, none, none⟩
 
@@ -40,7 +40,7 @@ def spawnIO (c : Cmd) : IO (Res Proc) := do
   | some g => C.procCgroup p g
   | none => pure ()
   match c.keep with
-  | some fd => C.procKeep p (u fd)
+  | some f => C.procKeep p f
   | none => pure ()
   let ok ← C.procStart p
   if ok.val == 1 then

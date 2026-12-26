@@ -22,6 +22,7 @@ structure Cage where
   egress : Bool
   allowConnect : List (String × Nat)
   memoryMb : Option Nat
+  instances : Nat
 
 /-- What every app is made with. -/
 structure Ctx where
@@ -258,7 +259,8 @@ def build (e : AppEntry) (ctx : Ctx) (codeDir name : String) (sh : Shared) : Co 
     return some a) : IO (Option Assets))
   let admin := (((ctx.granted.lookup name).getD []).lookup "LEECLOUD_ADMIN_URL").toList
   let cage := cageOf (if caged then ctx.sandbox else none) ⟨name, [Path'.parent ctx.hostJs, dir] ++ e.allowRead,
-    [state ++ "/do-sqlite"] ++ e.allowWrite, may "network", connectTargets (e.allowConnect ++ admin), e.memoryMb⟩
+    [state ++ "/do-sqlite"] ++ e.allowWrite, may "network", connectTargets (e.allowConnect ++ admin), e.memoryMb,
+    Nat.max 1 e.instances⟩
   let kv ← Kv.openDb (state ++ "/kv.sqlite")
   let durable ← Durable.openDb (state ++ "/durable.sqlite")
   let vectors ← Vectors.openDb (state ++ "/vectorize.sqlite")

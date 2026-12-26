@@ -1,0 +1,194 @@
+/-!
+Isolation by the operating system (`[isolation]`, Linux): the Workers of apps
+that are not trusted, installed or made while running, and of those with
+`isolate = true`, run in a bubblewrap cage. They have their own mounts,
+processes, IPC, host name and network; they see Node, the runtime, their code
+and their Durable Objects, and reach out only through Unix sockets (the
+bindings and the egress proxy). When leecloud is root they are another user.
+With cgroup v2 each app has limits on memory, CPU and processes, and a
+seccomp filter refuses the system calls they have no use for. Node's
+permission model stays on; this is a second wall.
+-/
+
+import Native
+import Egress
+
+structure Sandbox where
+  bwrap : String
+  /-- Who the Workers become when leecloud is root. -/
+  user : Option (Nat × Nat)
+  /-- The folder of a cgroup per app. -/
+  groups : Option String
+  seccomp : String
+  cfg : J
+
+namespace Sandbox
+
+/-- Turns the controllers on for the groups below `dir`. -/
+def enable (dir : String) (want : List String) : Co Bool := do
+  let mut ok := true
+  for c in want do
+    match ← (Fs.write (dir ++ "/cgroup.subtree_control") ("+" ++ c)).attempt with
+    | .ok _ => pure ()
+    | .error _ => ok := false
+  return ok
+
+/-- `workers/` below our own cgroup. A group with processes cannot have
+limited groups below it, so leecloud first moves into `leecloud/`. -/
+def groupsAt : Co (Option String) := do
+  let t ← io (Fs.read? "/proc/self/cgroup")
+  match ((t.getD "").splitOn "\n").find? (fun l => l.startsWith "0::") with
+  | none => return none
+  | some l => do
+    let own := "/sys/fs/cgroup" ++ (if l.drop 3 == "/" then "" else l.drop 3)
+    let have_ ← io (Fs.read? (own ++ "/cgroup.controllers"))
+    let words := ((have_.getD "").replace "\n" " ").splitOn " "
+    let want := ["memory", "pids", "cpu"].filter (fun c => words.contains c)
+    if want.isEmpty then return none
+    let first ← enable own want
+    let ok ← (if first then pure true else do
+      match ← (Fs.mkdirs (own ++ "/leecloud")).attempt with
+      | .error _ => pure false
+      | .ok _ => do
+        let ps ← io (Fs.read? (own ++ "/cgroup.procs"))
+        for p in ((ps.getD "").splitOn "\n").filter (fun s => !s.isEmpty) do
+          let _ ← (Fs.write (own ++ "/leecloud/cgroup.procs") p).attempt
+          pure ()
+        enable own want : Co Bool)
+    if !ok then return none
+    match ← (Fs.mkdirs (own ++ "/workers")).attempt with
+    | .error _ => return none
+    | .ok _ => do
+      let ok ← enable (own ++ "/workers") want
+      return if ok then some (own ++ "/workers") else none
+
+partial def giveTree (p : String) (uid gid : Nat) : Co Unit := do
+  needOk s!"換不了 {p} 的擁有者" (C.chown p (u uid) (u gid))
+  if (← io (Fs.isDir p)) then
+    for n in (← io (Fs.names p)) do giveTree (p ++ "/" ++ n) uid gid
+
+/-- The app's cgroup with its limits; the file a process joins it by. -/
+def groupOf (s : Sandbox) (c : Cage) : Co (Option String) := do
+  match s.groups with
+  | none => return none
+  | some g => do
+    let name := String.mk (c.app.data.map (fun ch => if ch.isAlphanum || ch == '-' || ch == '_' then ch else '_'))
+    let dir := g ++ "/" ++ name
+    Fs.mkdirs dir
+    let mem := match c.memoryMb with
+      | some m => toString ((m + 128) * c.instances * 1048576)
+      | none => "max"
+    let cpu := match s.cfg.at_ "cpu" with
+      | .num t => Native.centi t
+      | _ => 50
+    for (f, v) in [("memory.max", mem), ("pids.max", toString (s.cfg.getNat "pids" 64 * c.instances)),
+        ("cpu.max", s!"{Nat.max 1000 (cpu * 1000)} 100000")] do
+      let _ ← (Fs.write (dir ++ "/" ++ f) v).attempt
+      pure ()
+    return some (dir ++ "/cgroup.procs")
+
+/-- Node's folder, when the system's binds do not hold it. -/
+def nodeBinds (node : String) : Co (String × List String) := do
+  let found ← io (if node.contains '/' then pure (some node) else Native.which node)
+  match found with
+  | none => raiseMsg s!"找不到 {node}"
+  | some f => do
+    let real ← io (Fs.realD f)
+    if Path'.within "/usr" real then return (real, [])
+    let bin := Path'.parent real
+    let top := if bin.endsWith "/bin" then Path'.parent bin else bin
+    return (real, ["--ro-bind", top, top])
+
+def flags : List String := ["--die-with-parent", "--new-session", "--unshare-all", "--unshare-user", "--disable-userns", "--cap-drop", "ALL"]
+
+/-- The Worker's command, in the cage. -/
+def wrap (s : Sandbox) (c : Cage) (bindings dir : String) (cmd : Cmd) : Co Cmd := do
+  match s.user with
+  | some (uid, gid) => do
+    needOk s!"換不了 {dir} 的擁有者" (C.chown dir (u uid) (u gid))
+    for d in c.rw do
+      Fs.mkdirs d
+      giveTree d uid gid
+  | none => pure ()
+  let g ← s.groupOf c
+  let sys ← io Native.systemBinds
+  let (node, own) ← nodeBinds (cmd.argv.headD "node")
+  let mut ro : List String := []
+  for p in c.ro do
+    if (← io (Fs.exists_ p)) then ro := ro ++ ["--ro-bind", p, p]
+  let rw := (c.rw.map (fun p => ["--bind", p, p])).flatten
+  let env := if c.egress then ["NODE_USE_ENV_PROXY=1", "HTTP_PROXY=http://127.0.0.1:3128", "HTTPS_PROXY=http://127.0.0.1:3128",
+    "NO_PROXY=127.0.0.1:3129"] else []
+  return { cmd with
+    argv := [s.bwrap] ++ flags ++ ["--hostname", "worker"] ++ sys ++ own ++ ["--proc", "/proc", "--dev", "/dev",
+      "--size", toString (s.cfg.getNat "tmp_mb" 64 * 1048576), "--tmpfs", "/tmp"] ++ ro ++ rw
+      ++ ["--bind", dir, dir, "--bind", bindings, bindings, "--seccomp", "10", "--chdir", cmd.cwd.getD "/", "--", node] ++ cmd.argv.drop 1,
+    env := cmd.env.filter (fun e => !(e.startsWith "TMPDIR=")) ++ env, cwd := none, user := s.user, cgroup := g, keep := some s.seccomp }
+
+/-- What `Ctx.sandbox` holds. -/
+def cages (s : Sandbox) (bindings : String) (c : Cage) : CageFns :=
+  (fun dir cmd => s.wrap c bindings dir cmd,
+    if c.egress then some (fun dir stop => Egress.serve (dir ++ "/egress.sock") s.user c.allowConnect stop) else none)
+
+/-- As root the Workers are another user, who has to get into the data folder. -/
+partial def reachable (dir : String) : Co Unit := do
+  let _ ← io (C.stat dir)
+  let mode ← io C.statMode
+  if mode.val % 2 == 0 then
+    io (logError s!"[isolation] Worker 換成沒有權限的使用者，但進不了 {dir}：籠子裡的應用會起不來。請讓其他使用者可以通過（chmod o+x）")
+  else if dir != "/" then reachable (Path'.parent dir)
+
+/-- The user the Workers become; the name or `none` when we are not root. -/
+def userOf (name : String) (strict : Bool) : Co (Option (Nat × Nat)) := do
+  let me ← io C.uid
+  if me.val != 0 then return none
+  let r ← io (C.userId name)
+  if r.val != 0 then return some ((r.val - 1) / 4294967296, (r.val - 1) % 4294967296)
+  else do
+    if strict then bailMsg s!"[isolation] 的使用者 {name} 不存在（useradd -r {name}）"
+    io (logWarn s!"[isolation] 的使用者 {name} 不存在：Worker 會以 root 進籠子")
+    return none
+
+/-- Why no cage can be made here, or the cage maker. -/
+def make (cfg : J) (strict : Bool) (sockDir : String) : Co Sandbox := do
+  match ← io (Native.which "bwrap") with
+  | none => raiseMsg "找不到 bubblewrap（bwrap；Debian：apt install bubblewrap）"
+  | some bw => do
+    let user ← userOf ((cfg.getStr? "user").getD "leecloud-worker") strict
+    let bpf := sockDir ++ "/seccomp.bpf"
+    needOk "只有 Linux 支援" (C.seccompFile bpf)
+    let (st, _, err) ← (runCmd { Cmd.of ([bw] ++ flags ++ ["--ro-bind", "/", "/", "true"]) with user := user } "").context "bubblewrap 跑不起來"
+    if st != 0 then bailMsg s!"bubblewrap 開不了籠子：{err.trim}"
+    let g ← groupsAt
+    return ⟨bw, user, g, bpf, cfg⟩
+
+/-- By `[isolation] mode`: `on` insists on cages, `off` does without, and
+`auto` is to use them where they can be made. Until they have been tried with
+a real bubblewrap `auto` leaves them out too. -/
+def detect (cfg : J) (dev : Bool) (root sockDir : String) : Co (Option Sandbox) := do
+  let mode := (cfg.getStr? "mode").getD "auto"
+  if mode != "auto" && mode != "on" && mode != "off" then bailMsg s!"[isolation] mode 要是 auto、on 或 off（{mode}）"
+  if mode == "off" || (mode == "auto" && dev) then return none
+  if mode == "auto" then
+    io (logWarn "不可信的應用只有 Node 的權限模型，沒有作業系統層級的隔離（要用請設 [isolation] mode = \"on\"）")
+    return none
+  match ← (make cfg (mode == "on") sockDir).attempt with
+  | .error e => do
+    if mode == "on" then bailMsg s!"[isolation] mode = \"on\"，但{e.msg}"
+    io (logWarn s!"不可信的應用沒有作業系統層級的隔離：{e.msg}（只有 Node 的權限模型）")
+    return none
+  | .ok s => do
+    match s.user with
+    | some (_, gid) => do
+      -- the way to the sockets, for the group of the Workers
+      let _ ← io (C.chmod sockDir (u 457))
+      needOk "綁定 API 的 socket" (C.chown (sockDir ++ "/bindings.sock") (u 0) (u gid))
+      let _ ← io (C.chmod (sockDir ++ "/bindings.sock") (u 432))
+      reachable root
+    | none => pure ()
+    io (logInfo s!"不可信的應用（與 isolate = true 的應用）的 Worker 放進 bubblewrap 的籠子{match s.user with
+      | some (uid, _) => s!"，使用者 uid {uid}"
+      | none => ""}{if s.groups.isSome then "，cgroup 限制資源" else "（沒有 cgroup v2：不限資源）"}，seccomp 過濾系統呼叫")
+    return some s
+
+end Sandbox
