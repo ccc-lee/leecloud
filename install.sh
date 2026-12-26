@@ -215,6 +215,8 @@ ProtectHome=true
 PrivateTmp=true
 ReadWritePaths=/var/lib/leecloud
 LimitNOFILE=65536
+# [isolation] 替每個不可信的應用設記憶體、CPU 上限時要自己管 cgroup
+Delegate=yes
 
 [Install]
 WantedBy=multi-user.target

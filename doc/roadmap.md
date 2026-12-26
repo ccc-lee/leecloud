@@ -12,8 +12,8 @@ leecloud 仿照 [rucloud](https://github.com/ccc-claude-opus/rucloud)（Rust）�
 |---|---|---|---|
 | 0.1 | 閘道、靜態檔案、Worker、WebSocket、所有資料綁定、佇列、排程、Workflows、部署與管理 API、指令列 | runtime、platform、durable-sqlite、sockets、html-rewriter、data、dev、dx、check、deploy、ops、domain、dynamic、install、apps | ✓ |
 | 0.2 | S3 相容 API、HTTPS（自備憑證）與轉址、管理 API 走 HTTPS、Images | platform、edge、managed、compat、storage | ✓ |
-| 0.3 | ACME 自動憑證（TLS-ALPN-01、DNS-01 萬用字元、on-demand）、持續複寫與還原 | acme、replicate | ✓ |
-| 0.4 | AI Gateway、native 程式、作業系統層級的隔離（bubblewrap、cgroup、出口代理） | ai、native、sandbox、isolation | AI Gateway、native ✓；隔離 ○（寫好了，還沒在有 bubblewrap 的機器上跑過 isolation 測試，預設不開） |
+| 0.3 | ACME 自動憑證（TLS-ALPN-01、DNS-01 萬用字元、on-demand）、持續複寫與還原 | acme（也用 Pebble 跑過）、replicate | ✓ |
+| 0.4 | AI Gateway、native 程式、作業系統層級的隔離（bubblewrap、cgroup、出口代理） | ai、native、sandbox、isolation | ✓（cgroup 的上限只確認過寫入的數值） |
 | 0.5 | 使用說明（綁定、部署、和 Cloudflare 的差異）、Docker、安裝腳本 | 全部 | ✓（安裝腳本的 systemd 步驟還沒實測） |
 
 ## 功能對照
@@ -48,7 +48,7 @@ leecloud 仿照 [rucloud](https://github.com/ccc-claude-opus/rucloud)（Rust）�
 | Images（info、transform、draw、output） | 0.2 | `Images`、`native/img.c` |
 | ACME、萬用字元憑證（Cloudflare、Linode 的 DNS API） | 0.3 | `Acme`、`Dns` |
 | 持續複寫 `[replicate]`、`replica status` / `restore` | 0.3 | `Replica` |
-| 隔離 `[isolation]`、出口代理（還沒實測） | 0.4 | `Sandbox`、`Egress` |
+| 隔離 `[isolation]`、出口代理 | 0.4 | `Sandbox`、`Egress` |
 | AI Gateway、`ai-gateway` 指令 | 0.4 | `AiGateway` |
 
 ## 應用

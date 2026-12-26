@@ -98,10 +98,12 @@ leecloud ai-gateway --port 8790
 curl http://localhost:8790/default/openai/v1/chat/completions -H "authorization: Bearer $KEY" -H "cf-aig-cache-ttl: 60" -d '…'
 ```
 
+不可信的應用（執行中新增的、安裝的，以及 `isolate = true` 的）在裝了 bubblewrap 的 Linux 上會自動放進作業系統層級的籠子：看不到別的檔案與程序，連不到本機與區網，見 [doc/deploy.md](doc/deploy.md)。
+
 ## 還沒確認的部分
 
-* 作業系統層級的隔離（`[isolation] mode = "on"`，用 bubblewrap）已經寫好，但還沒有實際跑過，所以預設不開。
-* 自動憑證只對著 `tests/e2e/acme-server.mjs` 測過，還沒有向真正的 Let's Encrypt 申請過。
+* 隔離的資源上限（cgroup v2）只確認過寫入的數值，沒有在有 cgroup v2 的機器上看過實際效果。
+* 自動憑證用 Let's Encrypt 官方的測試伺服器 [Pebble](https://github.com/letsencrypt/pebble) 測過，還沒有向正式的 Let's Encrypt 申請過。
 * `install.sh` 在 Ubuntu 24.04 的容器裡測過編譯、安裝、設定與執行；容器裡沒有 systemd，所以啟動服務的那一步還沒測過。arm64 也還沒測過。
 * HTTPS 只有 HTTP/1.1，沒有 HTTP/2 與 HTTP/3；圖片沒有 AVIF。
 
@@ -121,7 +123,10 @@ curl http://localhost:8790/default/openai/v1/chat/completions -H "authorization:
 ```bash
 node --test tests/e2e/                          # 全部的整合測試
 node --test tests/e2e/apps.test.mjs             # 範例應用
+PEBBLE_BIN=<資料夾> node --test tests/e2e/acme.test.mjs   # 用 Pebble 測自動憑證
 ```
+
+`isolation.test.mjs` 需要 bubblewrap，以 root 執行時還需要使用者 `leecloud-worker`，沒有就略過。
 
 ## 授權
 

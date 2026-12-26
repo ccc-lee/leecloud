@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import net from 'node:net';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, writeFileSync, existsSync } from 'node:fs';
+import { mkdtempSync, chmodSync, mkdirSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { start, freePort } from './helpers.mjs';
@@ -79,6 +79,7 @@ const notes = (version, edgePort) => ({
 
 test('安裝、權限、props、對外連線、重新啟動、移除', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'rc-inst-'));
+  chmodSync(dir, 0o755); // 以 root 跑時，籠子裡的使用者要進得去
   const [edgePort, adminPort, filesPort] = [await freePort(), await freePort(), await freePort()];
   const cfg = join(dir, 'leecloud.toml');
   writeFileSync(cfg, `state_dir = "${join(dir, 'state')}"
@@ -218,6 +219,7 @@ const jobs = {
 
 test('安裝的應用：Queues 與 Workflows 各自一份', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'rc-inst-q-'));
+  chmodSync(dir, 0o755); // 以 root 跑時，籠子裡的使用者要進得去
   const [edgePort, adminPort] = [await freePort(), await freePort()];
   const cfg = join(dir, 'leecloud.toml');
   writeFileSync(cfg, `state_dir = "${join(dir, 'state')}"
@@ -311,6 +313,7 @@ function fakeSmtp() {
 
 test('寄信：SMTP 設定、email 權限、驗證過的收件地址', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'rc-mail-'));
+  chmodSync(dir, 0o755); // 以 root 跑時，籠子裡的使用者要進得去
   const smtp = fakeSmtp();
   await new Promise((r) => smtp.server.listen(0, '127.0.0.1', r));
   const smtpPort = smtp.server.address().port;
@@ -400,6 +403,7 @@ path = "${systemApp(dir, 'installer')}"
 // Workers AI：後端在管理 API 的 /ai 設定；安裝的應用要有 ai 權限；每個應用每天的用量與上限
 test('Workers AI：ai 權限、後端設定、用量與每天的上限', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'rc-ai-'));
+  chmodSync(dir, 0o755); // 以 root 跑時，籠子裡的使用者要進得去
   const fake = http.createServer(async (req, res) => {
     let body = '';
     for await (const c of req) body += c;

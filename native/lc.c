@@ -1206,9 +1206,12 @@ u64 lc_proc_start(u64 h) {
         if (p->keep) { int f = open(p->keep, O_RDONLY); if (f < 0) bad = errno; else if (f != 10) { dup2(f, 10); close(f); } }
         if (p->cgroup) { int f = open(p->cgroup, O_WRONLY); if (f >= 0) { ssize_t k = write(f, "0", 1); (void)k; close(f); } }
 #ifdef __linux__
-        prctl(PR_SET_PDEATHSIG, SIGKILL);
+        /* The right to listen on port 80 (systemd's AmbientCapabilities) is
+           leecloud's alone; bubblewrap also refuses to start with it. */
+        prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0);
         if (!bad && p->gid != NONE_POS) { if (setgroups(0, NULL) || setgid((gid_t)p->gid)) bad = errno; }
         if (!bad && p->uid != NONE_POS && setuid((uid_t)p->uid)) bad = errno;
+        prctl(PR_SET_PDEATHSIG, SIGKILL);   /* last: a change of user clears it */
 #endif
         if (!bad && p->cwd && chdir(p->cwd)) bad = errno;
         if (!bad) { environ = p->envp; (void)oldenv; execvp(p->argv[0], p->argv); bad = errno; }

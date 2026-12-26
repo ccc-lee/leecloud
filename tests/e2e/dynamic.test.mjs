@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, writeFileSync, existsSync } from 'node:fs';
+import { mkdtempSync, chmodSync, mkdirSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ROOT, start, freePort, sleep } from './helpers.mjs';
@@ -86,6 +86,7 @@ async function admin(port, path, { method = 'GET', body, token = ADMIN_TOKEN } =
 
 test('執行中新增、更新、隔離、重新啟動後還在、刪除', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'rc-dyn-'));
+  chmodSync(dir, 0o755); // 以 root 跑時，籠子裡的使用者要進得去
   const [edgePort, adminPort, helloPort] = [await freePort(), await freePort(), await freePort()];
   const cfg = join(dir, 'leecloud.toml');
   writeFileSync(cfg, `state_dir = "${join(dir, 'state')}"
@@ -184,6 +185,7 @@ port = ${helloPort}
 
 test('grant：被授權的應用拿到管理網址與 token；沒設管理 token 時自動產生', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'rc-dyn-grant-'));
+  chmodSync(dir, 0o755); // 以 root 跑時，籠子裡的使用者要進得去
   const app = (name) => {
     const d = join(dir, name);
     mkdirSync(join(d, 'src'), { recursive: true });

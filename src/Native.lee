@@ -110,9 +110,13 @@ def caged (n : Native) (argv : List String) : Co (List String) := do
     let cwd := match n.cfg.getStr? "cwd" with
       | some c => ["--bind", c, c, "--chdir", c]
       | none => []
+    -- a program outside the system's folders: only the file itself
+    let exe := argv.headD ""
+    let there ← io (Fs.isFile exe)
+    let own := if exe.startsWith "/" && there && !Path'.within "/usr" exe then ["--ro-bind", exe, exe] else []
     return [bw, "--die-with-parent", "--new-session", "--unshare-all", "--share-net", "--unshare-user", "--disable-userns",
       "--cap-drop", "ALL", "--hostname", "native"] ++ sys ++ ["--uid", toString uid.val, "--gid", toString uid.val, "--proc", "/proc",
-      "--dev", "/dev", "--tmpfs", "/tmp"] ++ cwd ++ ["--"] ++ argv
+      "--dev", "/dev", "--tmpfs", "/tmp"] ++ own ++ cwd ++ ["--remount-ro", "/", "--"] ++ argv
 
 /-- A decimal number in hundredths. -/
 def centi (s : String) : Nat :=

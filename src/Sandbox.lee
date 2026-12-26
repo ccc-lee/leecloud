@@ -122,7 +122,9 @@ def wrap (s : Sandbox) (c : Cage) (bindings dir : String) (cmd : Cmd) : Co Cmd :
   return { cmd with
     argv := [s.bwrap] ++ flags ++ ["--hostname", "worker"] ++ sys ++ own ++ ["--proc", "/proc", "--dev", "/dev",
       "--size", toString (s.cfg.getNat "tmp_mb" 64 * 1048576), "--tmpfs", "/tmp"] ++ ro ++ rw
-      ++ ["--bind", dir, dir, "--bind", bindings, bindings, "--seccomp", "10", "--chdir", cmd.cwd.getD "/", "--", node] ++ cmd.argv.drop 1,
+      ++ ["--bind", dir, dir, "--bind", bindings, bindings,
+        -- the cage's own root and /dev are memory without a limit
+        "--remount-ro", "/dev", "--remount-ro", "/", "--seccomp", "10", "--chdir", cmd.cwd.getD "/", "--", node] ++ cmd.argv.drop 1,
     env := cmd.env.filter (fun e => !(e.startsWith "TMPDIR=")) ++ env, cwd := none, user := s.user, cgroup := g, keep := some s.seccomp }
 
 /-- What `Ctx.sandbox` holds. -/
@@ -130,13 +132,14 @@ def cages (s : Sandbox) (bindings : String) (c : Cage) : CageFns :=
   (fun dir cmd => s.wrap c bindings dir cmd,
     if c.egress then some (fun dir stop => Egress.serve (dir ++ "/egress.sock") s.user c.allowConnect stop) else none)
 
-/-- As root the Workers are another user, who has to get into the data folder. -/
-partial def reachable (dir : String) : Co Unit := do
+/-- The folder on the way to `dir` that other users cannot pass. As root the
+Workers are another user, who has to get into the data folder. -/
+partial def closedAt (dir : String) : Co (Option String) := do
   let _ ← io (C.stat dir)
   let mode ← io C.statMode
-  if mode.val % 2 == 0 then
-    io (logError s!"[isolation] Worker 換成沒有權限的使用者，但進不了 {dir}：籠子裡的應用會起不來。請讓其他使用者可以通過（chmod o+x）")
-  else if dir != "/" then reachable (Path'.parent dir)
+  if mode.val % 2 == 0 then return some dir
+  if dir == "/" then return none
+  closedAt (Path'.parent dir)
 
 /-- The user the Workers become; the name or `none` when we are not root. -/
 def userOf (name : String) (strict : Bool) : Co (Option (Nat × Nat)) := do
@@ -150,11 +153,14 @@ def userOf (name : String) (strict : Bool) : Co (Option (Nat × Nat)) := do
     return none
 
 /-- Why no cage can be made here, or the cage maker. -/
-def make (cfg : J) (strict : Bool) (sockDir : String) : Co Sandbox := do
+def make (cfg : J) (strict : Bool) (root sockDir : String) : Co Sandbox := do
   match ← io (Native.which "bwrap") with
   | none => raiseMsg "找不到 bubblewrap（bwrap；Debian：apt install bubblewrap）"
   | some bw => do
     let user ← userOf ((cfg.getStr? "user").getD "leecloud-worker") strict
+    match ← (if user.isSome then closedAt root else pure none : Co (Option String)) with
+    | some d => bailMsg s!"Worker 換成沒有權限的使用者後進不了 {d}（要讓其他使用者可以通過：chmod o+x）"
+    | none => pure ()
     let bpf := sockDir ++ "/seccomp.bpf"
     needOk "只有 Linux 支援" (C.seccompFile bpf)
     let (st, _, err) ← (runCmd { Cmd.of ([bw] ++ flags ++ ["--ro-bind", "/", "/", "true"]) with user := user } "").context "bubblewrap 跑不起來"
@@ -163,19 +169,16 @@ def make (cfg : J) (strict : Bool) (sockDir : String) : Co Sandbox := do
     return ⟨bw, user, g, bpf, cfg⟩
 
 /-- By `[isolation] mode`: `on` insists on cages, `off` does without, and
-`auto` is to use them where they can be made. Until they have been tried with
-a real bubblewrap `auto` leaves them out too. -/
-def detect (cfg : J) (dev : Bool) (root sockDir : String) : Co (Option Sandbox) := do
+`auto` uses them where they can be made (never for `leecloud dev`), and warns
+where they cannot and some app would have been in one (`needed`). -/
+def detect (cfg : J) (dev needed : Bool) (root sockDir : String) : Co (Option Sandbox) := do
   let mode := (cfg.getStr? "mode").getD "auto"
   if mode != "auto" && mode != "on" && mode != "off" then bailMsg s!"[isolation] mode 要是 auto、on 或 off（{mode}）"
   if mode == "off" || (mode == "auto" && dev) then return none
-  if mode == "auto" then
-    io (logWarn "不可信的應用只有 Node 的權限模型，沒有作業系統層級的隔離（要用請設 [isolation] mode = \"on\"）")
-    return none
-  match ← (make cfg (mode == "on") sockDir).attempt with
+  match ← (make cfg (mode == "on") root sockDir).attempt with
   | .error e => do
     if mode == "on" then bailMsg s!"[isolation] mode = \"on\"，但{e.msg}"
-    io (logWarn s!"不可信的應用沒有作業系統層級的隔離：{e.msg}（只有 Node 的權限模型）")
+    if needed then io (logWarn s!"不可信的應用沒有作業系統層級的隔離：{e.msg}（只有 Node 的權限模型）")
     return none
   | .ok s => do
     match s.user with
@@ -184,9 +187,8 @@ def detect (cfg : J) (dev : Bool) (root sockDir : String) : Co (Option Sandbox) 
       let _ ← io (C.chmod sockDir (u 457))
       needOk "綁定 API 的 socket" (C.chown (sockDir ++ "/bindings.sock") (u 0) (u gid))
       let _ ← io (C.chmod (sockDir ++ "/bindings.sock") (u 432))
-      reachable root
     | none => pure ()
-    io (logInfo s!"不可信的應用（與 isolate = true 的應用）的 Worker 放進 bubblewrap 的籠子{match s.user with
+    if needed then io (logInfo s!"不可信的應用（與 isolate = true 的應用）的 Worker 放進 bubblewrap 的籠子{match s.user with
       | some (uid, _) => s!"，使用者 uid {uid}"
       | none => ""}{if s.groups.isSome then "，cgroup 限制資源" else "（沒有 cgroup v2：不限資源）"}，seccomp 過濾系統呼叫")
     return some s

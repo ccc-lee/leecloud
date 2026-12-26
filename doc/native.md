@@ -33,7 +33,7 @@ health_failures = 3                   # 可省略；連續健康檢查失敗幾�
 ## 安全邊界
 
 - 只有站長在 leecloud.toml 宣告的程式會跑；`[install]`、`[dynamic]` 的不可信應用不能宣告 native，也碰不到它。
-- 預設以 leecloud 的使用者身分執行、沒有籠子——等同站長自己部署的服務。`isolate = true`（Linux，**還沒實測**）進 bubblewrap 籠子：系統目錄唯讀、只有 `cwd` 可寫、`/tmp` 是 tmpfs、看不到家目錄與其他應用資料；網路共用（要聽 127.0.0.1:<port>，也代表能連外）。macOS 不支援 isolate（啟動時報錯）。半可信程式用 isolate，不可信程式碼仍不要跑。
+- 預設以 leecloud 的使用者身分執行、沒有籠子——等同站長自己部署的服務。`isolate = true`（Linux，要裝 bubblewrap）進 bubblewrap 籠子：系統目錄唯讀、只有 `cwd` 可寫，指令是系統目錄以外的檔案時只看得到那個檔案、`/tmp` 是 tmpfs、看不到家目錄與其他應用資料；網路共用（要聽 127.0.0.1:<port>，也代表能連外）。macOS 不支援 isolate（啟動時報錯）。半可信程式用 isolate，不可信程式碼仍不要跑。
 - 程式自己聽的埠若綁 `0.0.0.0` 會繞過閘道直接對外；請綁 `127.0.0.1`。
 
 ## 其他

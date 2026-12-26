@@ -220,22 +220,20 @@ curl -X DELETE -H "Authorization: Bearer $LEECLOUD_INSTALL_TOKEN" "$LEECLOUD_ADM
 
 ### 作業系統層級的隔離（`[isolation]`）
 
-> 這一節的功能已經寫好，但還沒有在有 bubblewrap 的機器上實際跑過，所以預設不開。
-
-`[install]`、`[dynamic]` 的應用是不可信的程式碼。Node 的權限模型（`sandbox`）擋得住一般的程式，但 Node 官方說明它不是擋惡意程式碼的安全邊界。在 Linux 上設定 `[isolation] mode = "on"`，leecloud 會把這些應用的 Worker 程序再放進 [bubblewrap](https://github.com/containers/bubblewrap)（`bwrap`）的籠子：
+`[install]`、`[dynamic]` 的應用是不可信的程式碼。Node 的權限模型（`sandbox`）擋得住一般的程式，但 Node 官方說明它不是擋惡意程式碼的安全邊界。在 Linux 上，裝了 bubblewrap（`sudo apt install bubblewrap`）之後，leecloud 會自動把這些應用的 Worker 程序再放進 [bubblewrap](https://github.com/containers/bubblewrap)（`bwrap`）的籠子：
 
 | 限制 | 做法 |
 |---|---|
-| 檔案 | 自己的 mount namespace：只看得到系統的 `/usr`、`/lib`、leecloud 的執行環境、應用自己的程式碼（唯讀）與 Durable Object 資料夾（可寫），`/tmp` 是有大小上限的 tmpfs。別的應用的資料、`leecloud.toml`、`/etc/passwd` 都不存在 |
+| 檔案 | 自己的 mount namespace：只看得到系統的 `/usr`、`/lib`、leecloud 的執行環境、應用自己的程式碼（唯讀）與 Durable Object 資料夾（可寫），`/tmp` 是有大小上限的 tmpfs，其餘都唯讀。別的應用的資料、`leecloud.toml`、`/etc/passwd` 都不存在 |
 | 網路 | 自己的 network namespace：只有自己的 `lo`。和 leecloud 之間只靠 Unix socket（綁定 API、這個程序池的資料夾）；連外經過 leecloud 的**出口代理**（`HTTP(S)_PROXY`），在籠子外面查 DNS，本機、私有網路、CGNAT、連結本地位址一律拒絕。沒有 `network` 權限的安裝應用沒有出口代理 |
 | 程序 | 自己的 pid、ipc、uts namespace；`--cap-drop ALL`、`--die-with-parent`、`--new-session`；不能再建 user namespace（`--disable-userns`，也就建不了其他 namespace） |
 | 系統呼叫 | seccomp 黑名單：`ptrace`、`mount`、`bpf`、`keyctl`、`userfaultfd`、`perf_event_open`、`io_uring`、載入核心模組、`kexec` 等 Worker 用不到的一律回 `EPERM` |
-| 使用者 | leecloud 是 root 時，Worker 先換成 `user`（預設 `leecloud-worker`，要先 `useradd -r leecloud-worker`） |
-| 資源 | 有 cgroup v2 時每個應用一個 cgroup（leecloud 自己的 cgroup 底下的 `workers/<應用>`）：記憶體（`memory_mb`）、CPU、程序數上限。systemd 的服務要加 `Delegate=yes` |
+| 使用者 | leecloud 是 root 時，Worker 先換成 `user`（預設 `leecloud-worker`，要先 `useradd -r leecloud-worker`）；資料夾要讓其他使用者可以通過（`chmod o+x`） |
+| 資源 | 有 cgroup v2 時每個應用一個 cgroup（leecloud 自己的 cgroup 底下的 `workers/<應用>`）：記憶體（`memory_mb`）、CPU、程序數上限。systemd 的服務要加 `Delegate=yes`（`install.sh` 建立的已經有） |
 
 ```toml
 [isolation]
-mode = "on"          # on（用不了就不啟動）、auto（預設；目前等同不用）、off
+mode = "auto"        # auto（預設：開得了籠子就用，開不了只發警告；leecloud dev 不用）、on（開不了就不啟動）、off
 user = "leecloud-worker"
 cpu = 0.5            # 每個應用最多幾顆 CPU
 pids = 64            # 每個 Worker 程序最多幾個程序／執行緒
@@ -243,6 +241,8 @@ tmp_mb = 64          # 籠子裡的 /tmp
 ```
 
 `leecloud.toml` 裡的應用也可以加 `isolate = true` 放進籠子。籠子裡連不到本機與區網；需要的本機服務用 `allow_connect = ["127.0.0.1:8799"]` 列出（出口代理只放行這些 `host:port`），有 `[dynamic]`、`[install]` 的 grant 的應用自動可以連管理 API。這一層是 Linux 的 namespace，共用同一個核心，擋不住核心本身的漏洞。
+
+在 Linux 6.18 上以 root、一般使用者、以及和 `install.sh` 的服務相同的權限各跑過 `tests/e2e/isolation.test.mjs`（檔案、程序、對外連線、各種寫法的本機位址、再開 namespace、掛載）。cgroup 只確認過寫入的上限正確，測試的機器沒有 cgroup v2，還沒有實際看過超過上限的情形。Ubuntu 24.04 等系統的 AppArmor 可能不讓一般使用者開 user namespace，這時 `auto` 會發警告、`on` 會說明原因。
 
 ### 持續複寫（建議正式環境開啟）
 

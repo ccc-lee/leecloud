@@ -136,7 +136,8 @@ def run (version : String) (cfg : ServeCfg) (dev : Bool) : Co Unit := do
     bail e
   let ca ← io extraCa
   let net ← nodeHasNet cfg.node
-  let box ← Sandbox.detect cfg.isolation dev root sockDir
+  let needed := cfg.dynamic.isSome || cfg.install.isSome || cfg.apps.any (fun a => a.isolate)
+  let box ← Sandbox.detect cfg.isolation dev needed root sockDir
   let ctx : Ctx := ⟨root, cfg.node, net, hostJs, sockDir, dev, grants cfg, cfg.idleTimeout, trusted, ⟨ca, false⟩,
     box.map (fun s => s.cages (sockDir ++ "/bindings.sock"))⟩
   let reg ← io (Registry.new cfg.domain)

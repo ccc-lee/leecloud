@@ -147,7 +147,7 @@ def register (a : Acme) (dir : J) : Co (String × String) := do
   if (old.getStr? "kid").isSome && old.getStr "server" == at_ then return (old.getStr "key", old.getStr "kid")
   let key ← io C.ecNew
   let mail := (a.cfg.getStrs "email").map (fun m => J.str ("mailto:" ++ m))
-  let (hs, _) ← a.post dir key "" at_ (some (.obj ([("termsOfServiceAgreed", .bool true)] ++ (if mail.isEmpty then [] else [("contact", .arr mail)])))) 3
+  let (hs, _) ← a.post dir key "" at_ (some (.obj ([("termsOfServiceAgreed", .bool true)] ++ (if mail.isEmpty then [] else [("contact", .arr mail)])))) 8
   let kid := Headers.getD hs "location" ""
   if kid.isEmpty then bailMsg "ACME 伺服器沒有給帳號的網址"
   let t ← io (J.text (.obj [("server", .str at_), ("kid", .str kid), ("key", .str key)]))
@@ -163,7 +163,7 @@ structure Work where
   thumb : String
 
 def Work.get (w : Work) (a : Acme) (url : String) : Co J := do
-  let (_, t) ← a.post w.dir w.key w.kid url none 3
+  let (_, t) ← a.post w.dir w.key w.kid url none 8
   let j ← io (J.parseD t)
   return j
 
@@ -204,7 +204,7 @@ pending authorization's identifier, token's key authorization and kind. -/
 def obtain (a : Acme) (hosts : List String) (kind : String) (prove : String → String → Co Unit) (wait : Nat) : Co (String × String) := do
   let w ← a.begin_
   let ids := hosts.map (fun h => J.obj [("type", .str "dns"), ("value", .str h)])
-  let (hs, t) ← a.post w.dir w.key w.kid (w.dir.getStr "newOrder") (some (.obj [("identifiers", .arr ids)])) 3
+  let (hs, t) ← a.post w.dir w.key w.kid (w.dir.getStr "newOrder") (some (.obj [("identifiers", .arr ids)])) 8
   let url := Headers.getD hs "location" ""
   let order ← io (J.parseD t)
   let mut ready : List String := []
@@ -218,14 +218,14 @@ def obtain (a : Acme) (hosts : List String) (kind : String) (prove : String → 
         ready := ready ++ [c.getStr "url"]
   if !ready.isEmpty && wait > 0 then sleepMs (wait * 1000)
   for c in ready do
-    let _ ← a.post w.dir w.key w.kid c (some (.obj [])) 3
+    let _ ← a.post w.dir w.key w.kid c (some (.obj [])) 8
     pure ()
   let _ ← a.settle w url 250 90000 ["pending"]
   let key ← io C.ecNew
   let csr ← io (C.csr key (",".intercalate (hosts.map (fun h => "DNS:" ++ h))))
-  let _ ← a.post w.dir w.key w.kid (order.getStr "finalize") (some (.obj [("csr", .str csr)])) 3
+  let _ ← a.post w.dir w.key w.kid (order.getStr "finalize") (some (.obj [("csr", .str csr)])) 8
   let done ← a.settle w url 250 90000 ["pending", "ready", "processing"]
-  let (_, chain) ← a.post w.dir w.key w.kid (done.getStr "certificate") none 3
+  let (_, chain) ← a.post w.dir w.key w.kid (done.getStr "certificate") none 8
   return (chain, key)
 
 /-- TLS-ALPN-01: the proof is a certificate of its own on the HTTPS port. -/
